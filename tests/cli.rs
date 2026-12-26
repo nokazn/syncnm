@@ -424,3 +424,55 @@ fn test_workspaces_with_braces() {
   env.auto();
   assert_eq!(env.calls(), 2);
 }
+
+#[test]
+fn test_failure_after_lockfile_was_rewritten() {
+  let env = Env::new();
+  fs::write(env.path("rewrite"), "").unwrap();
+  // node_modules isn't cached with workspaces
+  fs::write(
+    env.path("project/package.json"),
+    r#"{ "workspaces": ["packages/*"] }"#,
+  )
+  .unwrap();
+  env.syncnm("project", &["install"]);
+  env.lock("b");
+  env.auto();
+  env.lock("a");
+  fs::write(env.path("offline"), "").unwrap();
+  assert!(!env.auto().status.success());
+  assert_eq!(env.calls(), 3);
+  assert!(is_silent(&env.auto()));
+  assert_eq!(env.calls(), 3);
+}
+
+#[test]
+fn test_change_cache_dir() {
+  let env = Env::new();
+  let custom = env.path("custom");
+  env.syncnm("project", &["install", "-c", custom.to_str().unwrap()]);
+  env.lock("b");
+  env.auto();
+  let caches = || {
+    fs::read_dir(&custom)
+      .unwrap()
+      .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+      .count()
+  };
+  assert_eq!(caches(), 1);
+  let another = env.path("another");
+  env.syncnm("project", &["install", "-c", another.to_str().unwrap()]);
+  assert_eq!(caches(), 0);
+}
+
+#[test]
+fn test_uninstall_without_cache_dir() {
+  let env = Env::new();
+  let custom = env.path("custom");
+  env.syncnm("project", &["install", "-c", custom.to_str().unwrap()]);
+  fs::remove_dir_all(&custom).unwrap();
+  fs::write(&custom, "").unwrap();
+  assert!(env.syncnm("project", &["uninstall"]).status.success());
+  env.lock("b");
+  assert!(is_silent(&env.auto()));
+}

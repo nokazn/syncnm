@@ -40,12 +40,17 @@ pub fn enable(base_dir: impl AsRef<Path>, cache_dir: Option<PathBuf>) -> Result<
     .map(crate::utils::path::to_absolute_path)
     .transpose()?;
   let registry = Registry::new()?;
-  let cache_dir = cache_dir.or(
-    registry
-      .find_exact(&base_dir)?
-      .and_then(|config| config.cache_dir),
-  );
-  registry.add(base_dir.clone(), ProjectConfig { cache_dir })?;
+  let previous = registry.find_exact(&base_dir)?;
+  let config = match (cache_dir, previous) {
+    (None, Some(previous)) => previous,
+    (cache_dir, previous) => {
+      if let Some(previous) = previous.filter(|previous| previous.cache_dir != cache_dir) {
+        clear_cache(&base_dir, previous);
+      }
+      ProjectConfig { cache_dir }
+    }
+  };
+  registry.add(base_dir.clone(), config)?;
   Ok(base_dir)
 }
 
@@ -58,12 +63,19 @@ pub fn disable(base_dir: impl AsRef<Path>) -> Result<Option<PathBuf>> {
     Some(config) => config,
     None => return Ok(None),
   };
-  let cache = Cache::new(&base_dir, to_node_modules_dir(&base_dir), config.cache_dir)?;
-  let _lock = cache.lock()?;
-  cache.clear()?;
+  clear_cache(&base_dir, config);
   // the last, so that this can be retried if interrupted
   registry.remove(&base_dir)?;
   Ok(Some(base_dir))
+}
+
+/// Failures are only reported, so that the project can be disabled even if the directory is unavailable
+fn clear_cache(base_dir: &Path, config: ProjectConfig) {
+  let result = Cache::new(base_dir, to_node_modules_dir(base_dir), config.cache_dir)
+    .and_then(|cache| cache.lock().and_then(|_lock| cache.clear()));
+  if let Err(error) = result {
+    log::error!("Failed to remove caches: {error}");
+  }
 }
 
 /// Sync node_modules of the project
@@ -179,6 +191,8 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
   let lockfile = Lockfile::find(base_dir, project_root.kind);
   let key_before = key;
   let key = generate_cache_key(base_dir, lockfile.as_ref(), &project_root)
+    // the next check also sees the alias
+    .and_then(|key| cache.resolve_alias(key))
     .unwrap_or_else(|_| key_before.clone());
   match result {
     Ok(()) => {
@@ -220,7 +234,7 @@ fn generate_cache_key(
 ) -> Result<Hash> {
   let lockfile_hash = match lockfile {
     Some(lockfile) => lockfile.generate_hash()?.to_string(),
-    None => "none".to_string(),
+    None => format!("none_{:?}", project.kind).to_lowercase(),
   };
   let project_hash = project.generate_hash()?;
   let base_dir = to_dir_key(base_dir);

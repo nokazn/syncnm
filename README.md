@@ -58,5 +58,5 @@ Installing dependencies runs lifecycle scripts of the project, so the hook does 
 
 - Dependencies in `package.json` (including workspaces), the lockfile and `pnpm-workspace.yaml` are compared with those at the last sync.
 - `node_modules` for the previous dependencies is moved to the cache directory, and moved back when you return to them. The latest 5 are kept per project. This isn't used for projects with workspaces, or when the cache directory is on another file system.
-- If you change `node_modules` by yourself, such as with `npm install foo`, the install command runs once more on it to make sure that it's up to date.
+- If you change `node_modules` by yourself, such as with `npm install foo`, the install command runs once more on it to make sure that it's up to date. Changes which don't involve dependencies in `package.json` or the lockfile, such as `npm link`, are left as they are. To install from scratch, remove `node_modules`.
 - If the install command fails or is interrupted, the previous `node_modules` is put back if it was moved to the cache. The hook doesn't retry until dependencies change. Run `syncnm run` to retry.
