@@ -24,7 +24,7 @@ jobs:
       - name: Check formatting
         run: nix develop -c cargo fmt --check
       - name: Run linting
-        run: nix develop -c cargo clippy
+        run: nix develop -c cargo clippy --all-targets
       - name: Run tests
         run: nix develop -c cargo test --locked --frozen --all-features
 
@@ -40,6 +40,6 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
       - name: Run linting
-        run: cargo clippy
+        run: cargo clippy --all-targets
       - name: Run tests
         run: cargo test --locked --frozen --all-features
