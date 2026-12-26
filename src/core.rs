@@ -13,7 +13,7 @@ use crate::{
   registry::{ProjectConfig, Registry},
   utils::{
     hash::{Hash, Hashable},
-    path::{normalize_dir, to_dir_key},
+    path::{normalize_dir, normalize_removed_dir, to_dir_key},
   },
 };
 
@@ -39,21 +39,30 @@ pub fn enable(base_dir: impl AsRef<Path>, cache_dir: Option<PathBuf>) -> Result<
   let cache_dir = cache_dir
     .map(crate::utils::path::to_absolute_path)
     .transpose()?;
-  Registry::new()?.add(base_dir.clone(), ProjectConfig { cache_dir })?;
+  let registry = Registry::new()?;
+  let cache_dir = cache_dir.or(
+    registry
+      .find_exact(&base_dir)?
+      .and_then(|config| config.cache_dir),
+  );
+  registry.add(base_dir.clone(), ProjectConfig { cache_dir })?;
   Ok(base_dir)
 }
 
 /// Disable the shell hook in the project, and remove its caches.
 /// Return `None` if it's not enabled.
 pub fn disable(base_dir: impl AsRef<Path>) -> Result<Option<PathBuf>> {
-  let base_dir = normalize_dir(base_dir)?;
-  let config = match Registry::new()?.remove(&base_dir)? {
+  let base_dir = normalize_removed_dir(base_dir)?;
+  let registry = Registry::new()?;
+  let config = match registry.find_exact(&base_dir)? {
     Some(config) => config,
     None => return Ok(None),
   };
   let cache = Cache::new(&base_dir, to_node_modules_dir(&base_dir), config.cache_dir)?;
   let _lock = cache.lock()?;
   cache.clear()?;
+  // the last, so that this can be retried if interrupted
+  registry.remove(&base_dir)?;
   Ok(Some(base_dir))
 }
 
@@ -63,9 +72,8 @@ pub fn run(base_dir: impl AsRef<Path>, cache_dir: Option<PathBuf>) -> Result<Out
   let cache_dir = match cache_dir {
     Some(cache_dir) => Some(cache_dir),
     None => Registry::new()?
-      .find(&base_dir)?
-      .filter(|(dir, _)| *dir == base_dir)
-      .and_then(|(_, config)| config.cache_dir),
+      .find_exact(&base_dir)?
+      .and_then(|config| config.cache_dir),
   };
   let cache = Cache::new(&base_dir, to_node_modules_dir(&base_dir), cache_dir)?;
   sync(&base_dir, &cache, false)
@@ -156,14 +164,15 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
     package_manager.install_sub_command,
     base_dir.display()
   );
-  cache.begin_install(&key)?;
   // Ctrl-C is also sent to the package manager. Wait for it to exit in order to clean up.
   let _ = ctrlc::set_handler(|| {});
-  let result = package_manager.execute_install(base_dir);
+  let result = cache
+    .begin_install(&key)
+    .and_then(|_| package_manager.execute_install(base_dir));
 
   // a lockfile may updated after executing install
   let lockfile = Lockfile::find(base_dir, project_root.kind);
-  let key = generate_cache_key(base_dir, lockfile.as_ref(), &project_root)?;
+  let key = generate_cache_key(base_dir, lockfile.as_ref(), &project_root).unwrap_or(key);
   match result {
     Ok(()) => {
       cache.save(&key)?;

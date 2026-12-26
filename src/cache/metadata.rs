@@ -5,7 +5,6 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::errors::{to_error, Error};
-use crate::utils::path::{to_dir_key, DirKey};
 use crate::utils::{fs, hash::Hash, lock::FileLock};
 
 const FILE_NAME: &str = "metadata.json";
@@ -35,6 +34,10 @@ pub struct MetadataContents {
   pub caches: HashMap<Hash, CacheMeta>,
 }
 
+fn to_project_key(base_dir: impl AsRef<Path>) -> String {
+  base_dir.as_ref().to_string_lossy().to_string()
+}
+
 impl MetadataContents {
   pub fn has_errors(&self) -> bool {
     self.failed_hash_key.is_some() || self.last_error.is_some()
@@ -43,7 +46,8 @@ impl MetadataContents {
 
 #[derive(PartialEq, Clone, Debug, Default)]
 pub struct Metadata {
-  pub contents: HashMap<DirKey, MetadataContents>,
+  /// Keyed by the absolute path of a project
+  pub contents: HashMap<String, MetadataContents>,
   pub file_path: PathBuf,
 }
 
@@ -57,7 +61,7 @@ impl Metadata {
       });
     }
     let contents = fs::read_to_string(&file_path)?;
-    serde_json::from_str::<HashMap<DirKey, MetadataContents>>(&contents)
+    serde_json::from_str::<HashMap<String, MetadataContents>>(&contents)
       .map(|contents| Self {
         contents,
         file_path: file_path.clone(),
@@ -68,7 +72,7 @@ impl Metadata {
   pub fn get(&self, base_dir: impl AsRef<Path>) -> MetadataContents {
     self
       .contents
-      .get(&to_dir_key(base_dir))
+      .get(&to_project_key(base_dir))
       .cloned()
       .unwrap_or_default()
   }
@@ -82,7 +86,10 @@ impl Metadata {
   ) -> Result<T> {
     let _lock = FileLock::wait(cache_dir.as_ref().join(LOCK_FILE_NAME))?;
     let mut metadata = Self::new(cache_dir)?;
-    let result = f(metadata.contents.entry(to_dir_key(base_dir)).or_default());
+    let result = f(metadata
+      .contents
+      .entry(to_project_key(base_dir))
+      .or_default());
     let json = serde_json::to_string(&metadata.contents).map_err(to_error)?;
     fs::write_atomic(&metadata.file_path, json)?;
     Ok(result)

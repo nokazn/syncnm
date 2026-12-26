@@ -15,6 +15,13 @@ use crate::{
 const FILE_NAME: &str = "projects.json";
 const LOCK_FILE_NAME: &str = "projects.lock";
 
+pub fn to_state_dir() -> Result<PathBuf> {
+  dirs::state_dir()
+    .or(dirs::data_local_dir())
+    .map(|dir| dir.join(APP_NAME))
+    .ok_or(Error::NotAccessible(PathBuf::from("State directory in your environment")).into())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct ProjectConfig {
   pub cache_dir: Option<PathBuf>,
@@ -31,12 +38,9 @@ pub struct Registry {
 
 impl Registry {
   pub fn new() -> Result<Self> {
-    dirs::state_dir()
-      .or(dirs::data_local_dir())
-      .map(|dir| Self {
-        dir: dir.join(APP_NAME),
-      })
-      .ok_or(Error::NotAccessible(PathBuf::from("State directory in your environment")).into())
+    Ok(Self {
+      dir: to_state_dir()?,
+    })
   }
 
   fn read(&self) -> Result<Projects> {
@@ -65,6 +69,10 @@ impl Registry {
 
   pub fn remove(&self, base_dir: &Path) -> Result<Option<ProjectConfig>> {
     self.update(|projects| projects.remove(base_dir))
+  }
+
+  pub fn find_exact(&self, base_dir: &Path) -> Result<Option<ProjectConfig>> {
+    Ok(self.read()?.remove(base_dir))
   }
 
   /// Find the nearest enabled project which contains `dir`

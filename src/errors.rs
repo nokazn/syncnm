@@ -45,22 +45,10 @@ pub enum Error {
   InvalidWorkspace(PathBuf),
 
   #[error(
-    "\"name\" or \"version\" are missing in {}",
-    stringify_path(vec![.0.to_path_buf()])
-  )]
-  InvalidPackageJsonFieldsForYarn(PathBuf),
-
-  #[error(
     "\"private\" should be set to true in {}",
     stringify_path(vec![.0.to_path_buf()])
   )]
   InvalidPackageJsonPrivateForYarn(PathBuf),
-
-  #[error(
-    "\"name\" is missing in {}",
-    stringify_path(vec![.0.to_path_buf()])
-  )]
-  InvalidPackageJsonFieldsForBun(PathBuf),
 
   #[error(
     "Failed to parse {}: {}",

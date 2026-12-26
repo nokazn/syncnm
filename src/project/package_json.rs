@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::Result;
+use itertools::Itertools;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -71,6 +72,9 @@ pub struct PackageJson {
   pub optionalDependencies: Option<Dependencies>,
   #[serde(default, deserialize_with = "deserialize_workspaces")]
   pub workspaces: Option<Vec<String>>,
+  /// Catalogs of Bun, which can be at the top level or in `workspaces`
+  #[serde(skip)]
+  pub catalogs: Option<String>,
 }
 
 impl PackageJson {
@@ -78,10 +82,29 @@ impl PackageJson {
     let file_path = to_package_json_path(base_dir);
     let contents = fs::read_to_string(&file_path);
     match contents {
-      Ok(contents) => serde_json::from_str::<Self>(&contents)
+      Ok(contents) => serde_json::from_str::<Value>(&contents)
+        .and_then(|value| {
+          Ok(Self {
+            catalogs: Self::extract_catalogs(&value),
+            ..serde_json::from_value(value)?
+          })
+        })
         .map_err(|error| Error::Parse(vec![file_path], error.to_string()).into()),
       Err(_) => Err(Error::NoEntry(vec![file_path]).into()),
     }
+  }
+
+  fn extract_catalogs(value: &Value) -> Option<String> {
+    let catalogs = [
+      "/catalog",
+      "/catalogs",
+      "/workspaces/catalog",
+      "/workspaces/catalogs",
+    ]
+    .iter()
+    .filter_map(|pointer| Some(format!("{pointer}: {}", value.pointer(pointer)?)))
+    .join("\n");
+    (!catalogs.is_empty()).then_some(catalogs)
   }
 }
 

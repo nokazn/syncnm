@@ -29,23 +29,19 @@ pub fn generate_fingerprint(node_modules_dir: impl AsRef<Path>) -> Option<Hash> 
   if !dir.is_dir() {
     return None;
   }
-  let states = INSTALL_STATES
+  // Bun doesn't leave any install states, so see installed packages as well
+  let packages = fs::read_dir(dir)
+    .ok()?
+    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+    .filter(|name| !name.starts_with('.'))
+    .sorted();
+  let entries = INSTALL_STATES
     .iter()
-    .filter_map(|name| describe(dir, name))
-    .collect_vec();
-  let entries = if states.is_empty() {
-    // Bun doesn't leave any install states, so see installed packages instead
-    fs::read_dir(dir)
-      .ok()?
-      .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-      .filter(|name| !name.starts_with('.'))
-      .sorted()
-      .filter_map(|name| describe(dir, &name))
-      .collect_vec()
-  } else {
-    states
-  };
-  Fingerprint(entries.join("\n")).generate_hash().ok()
+    .map(|name| name.to_string())
+    .chain(packages)
+    .filter_map(|name| describe(dir, &name))
+    .join("\n");
+  Fingerprint(entries).generate_hash().ok()
 }
 
 fn describe(dir: &Path, name: &str) -> Option<String> {
@@ -70,7 +66,6 @@ mod tests {
     let dir = temp_dir.path().join("node_modules");
     assert_eq!(generate_fingerprint(&dir), None);
 
-    // without install states
     fs::create_dir_all(dir.join("a")).unwrap();
     let only_a = generate_fingerprint(&dir);
     assert!(only_a.is_some());
@@ -79,11 +74,8 @@ mod tests {
     fs::create_dir_all(dir.join("b")).unwrap();
     assert_ne!(generate_fingerprint(&dir), only_a);
 
-    // with install states
     fs::write(dir.join(".package-lock.json"), "{}").unwrap();
     let npm = generate_fingerprint(&dir);
-    fs::create_dir_all(dir.join("c")).unwrap();
-    assert_eq!(generate_fingerprint(&dir), npm);
     fs::write(dir.join(".package-lock.json"), "{ }").unwrap();
     assert_ne!(generate_fingerprint(&dir), npm);
   }

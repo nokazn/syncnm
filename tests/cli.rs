@@ -3,9 +3,11 @@
 
 use std::{
   fs,
-  os::unix::fs::PermissionsExt,
+  os::unix::{fs::PermissionsExt, process::CommandExt},
   path::PathBuf,
   process::{Command, Output},
+  thread,
+  time::Duration,
 };
 
 use tempfile::TempDir;
@@ -16,6 +18,11 @@ echo "$@" >> "$HOME/calls"
 if [ -e "$HOME/offline" ]; then
   mkdir -p node_modules/partial
   exit 1
+fi
+if [ -e "$HOME/slow" ]; then
+  mkdir -p node_modules/partial
+  touch "$HOME/started"
+  sleep 5
 fi
 mkdir -p "node_modules/$(cat package-lock.json)"
 date +%N > node_modules/.package-lock.json
@@ -234,4 +241,129 @@ printf b > package-lock.json
   assert_eq!(statuses, ["status=3", "status=4", "status=5"]);
   assert_eq!(env.calls(), 2);
   assert!(env.installed("b"));
+}
+
+#[test]
+fn test_terminal_is_closed_while_installing() {
+  let env = Env::new();
+  env.syncnm("project", &["install"]);
+  env.lock("b");
+  fs::write(env.path("slow"), "").unwrap();
+  let mut child = env
+    .command(env!("CARGO_BIN_EXE_syncnm"), "project")
+    .args(["run", "--auto"])
+    .process_group(0)
+    .spawn()
+    .unwrap();
+  for _ in 0..1000 {
+    if env.path("started").exists() {
+      break;
+    }
+    thread::sleep(Duration::from_millis(5));
+  }
+  Command::new("kill")
+    .args(["-HUP", "--", &format!("-{}", child.id())])
+    .status()
+    .unwrap();
+  child.wait().unwrap();
+  assert!(env.installed("a"));
+  assert!(!env.installed("partial"));
+}
+
+#[test]
+fn test_uninstall_removed_project() {
+  let env = Env::new();
+  env.syncnm("project", &["install"]);
+  fs::rename(env.path("project"), env.path("moved")).unwrap();
+  let project = env.path("project");
+  let project = project.to_str().unwrap();
+  assert!(env.syncnm("", &["uninstall", project]).status.success());
+
+  // another project at the same path isn't enabled
+  fs::rename(env.path("moved"), env.path("project")).unwrap();
+  env.lock("b");
+  assert!(is_silent(&env.auto()));
+  assert_eq!(env.calls(), 1);
+}
+
+#[test]
+fn test_install_again_keeps_cache_dir() {
+  let env = Env::new();
+  let cache_dir = env.path("custom");
+  env.syncnm("project", &["install", "-c", cache_dir.to_str().unwrap()]);
+  env.syncnm("project", &["install"]);
+  assert_eq!(env.calls(), 1);
+}
+
+#[test]
+fn test_projects_with_similar_paths() {
+  let env = Env::new();
+  for dir in ["my/app", "my_app"] {
+    fs::create_dir_all(env.path(dir)).unwrap();
+    fs::write(env.path(dir).join("package.json"), "{}").unwrap();
+    fs::write(env.path(dir).join("package-lock.json"), "a").unwrap();
+    env.syncnm(dir, &["install"]);
+    assert!(env.path(dir).join("node_modules/a").is_dir());
+  }
+  assert_eq!(env.calls(), 2);
+}
+
+#[test]
+fn test_different_failures_with_the_same_message() {
+  let env = Env::new();
+  env.syncnm("project", &["install"]);
+  fs::create_dir_all(env.path("project/packages/a")).unwrap();
+  fs::write(env.path("project/packages/a/package.json"), "{}").unwrap();
+  fs::write(
+    env.path("project/package.json"),
+    r#"{ "workspaces": ["packages/*"] }"#,
+  )
+  .unwrap();
+  fs::write(env.path("offline"), "").unwrap();
+  for name in ["b", "c"] {
+    env.lock(name);
+    assert!(!env.auto().status.success());
+    assert!(is_silent(&env.auto()));
+  }
+}
+
+#[test]
+fn test_dependencies_not_in_lockfile() {
+  let env = Env::new();
+  let write = |path: &str, contents: &str| {
+    let path = env.path("project").join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+  };
+  fs::copy(env.path("bin/npm"), env.path("bin/yarn")).unwrap();
+  let root = r#""private": true, "packageManager": "yarn@4.0.0", "workspaces""#;
+  write(
+    "package.json",
+    &format!(r#"{{ {root}: ["packages/*", "libs/*"] }}"#),
+  );
+  // neither name nor version
+  write("packages/a/package.json", "{}");
+  env.syncnm("project", &["install"]);
+  assert!(is_silent(&env.auto()));
+
+  write(
+    "packages/a/package.json",
+    r#"{ "dependencies": { "b": "1.0.0" } }"#,
+  );
+  env.auto();
+  assert_eq!(env.calls(), 2);
+
+  // move a package
+  fs::create_dir_all(env.path("project/libs")).unwrap();
+  fs::rename(env.path("project/packages/a"), env.path("project/libs/a")).unwrap();
+  env.auto();
+  assert_eq!(env.calls(), 3);
+
+  write(
+    "package.json",
+    &format!(r#"{{ {root}: {{ "packages": ["libs/*"], "catalog": {{ "b": "2.0.0" }} }} }}"#),
+  );
+  env.auto();
+  assert_eq!(env.calls(), 4);
+  assert!(is_silent(&env.auto()));
 }

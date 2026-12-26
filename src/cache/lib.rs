@@ -8,6 +8,7 @@ use crate::cache::fingerprint::generate_fingerprint;
 use crate::cache::metadata::{CacheMeta, Metadata, MetadataContents};
 use crate::core::APP_NAME;
 use crate::errors::Error;
+use crate::registry::to_state_dir;
 use crate::utils::path::to_absolute_path;
 use crate::utils::{
   fs,
@@ -18,9 +19,9 @@ use crate::utils::{
 /// The number of node_modules directories to keep per project, including the one in use
 const MAX_CACHES: usize = 5;
 
-struct LockKey<'a>(&'a Path);
+struct ProjectId<'a>(&'a Path);
 
-impl Hashable for LockKey<'_> {
+impl Hashable for ProjectId<'_> {
   fn to_hash_target(&self) -> Result<impl AsRef<[u8]>> {
     Ok(self.0.to_string_lossy().to_string())
   }
@@ -33,6 +34,8 @@ pub struct Cache {
   base_dir: PathBuf,
   target_dir: PathBuf,
   cache_dir: PathBuf,
+  /// Distinguishes projects in directories shared by all projects
+  id: Hash,
 }
 
 impl Cache {
@@ -41,7 +44,8 @@ impl Cache {
     target_dir: impl AsRef<Path>,
     cache_dir: Option<impl AsRef<Path>>,
   ) -> Result<Self> {
-    let base_dir = fs::exists_dir(base_dir)?;
+    let base_dir = to_absolute_path(base_dir)?;
+    let id = ProjectId(&base_dir).generate_hash()?;
     let target_dir = to_absolute_path(target_dir)?;
     let cache_dir = Self::resolve_cache_dir(cache_dir)?;
     let cache_dir = fs::exists_dir(&cache_dir).or(fs::make_dir_if_not_exists(&cache_dir))?;
@@ -49,6 +53,7 @@ impl Cache {
       base_dir,
       target_dir,
       cache_dir,
+      id,
     })
   }
 
@@ -60,12 +65,16 @@ impl Cache {
   }
 
   fn to_cache_path(&self, key: &Hash) -> PathBuf {
-    self.cache_dir.join(key.to_string())
+    self
+      .cache_dir
+      .join(self.id.to_string())
+      .join(key.to_string())
   }
 
+  /// It isn't in the cache directory, because another one can be specified for the same project
   fn to_lock_path(&self) -> Result<PathBuf> {
-    let key = LockKey(&self.base_dir).generate_hash()?;
-    Ok(self.cache_dir.join(format!("{}.lock", key)))
+    let dir = fs::make_dir_if_not_exists(to_state_dir()?)?;
+    Ok(dir.join(format!("{}.lock", self.id)))
   }
 
   /// Wait until other processes finish syncing the project
@@ -136,6 +145,8 @@ impl Cache {
       state.current_hash_key = None;
       state.fingerprint = None;
       state.failed_hash_key = Some(key.clone());
+      // the next error is of another installation even if the message is the same
+      state.last_error = None;
     })
   }
 
@@ -199,8 +210,11 @@ impl Cache {
 
   /// Remove all caches of the project. node_modules in the project is left as is.
   pub fn clear(&self) -> Result<()> {
-    let caches = self.update(|state| std::mem::take(state).caches)?;
-    self.remove_caches(caches.keys())
+    let caches = self.cache_dir.join(self.id.to_string());
+    if caches.is_dir() {
+      fs::remove_dir_all(caches)?;
+    }
+    self.update(|state| *state = MetadataContents::default())
   }
 
   fn remove_caches<'a>(&self, keys: impl Iterator<Item = &'a Hash>) -> Result<()> {
@@ -330,10 +344,9 @@ mod tests {
   fn test_limit_and_clear() {
     let p = Project::new();
     let count = || {
-      fs::read_dir(&p.cache.cache_dir)
-        .unwrap()
-        .filter(|e| e.as_ref().unwrap().path().is_dir())
-        .count()
+      fs::read_dir(p.cache.cache_dir.join(p.cache.id.to_string()))
+        .map(|caches| caches.count())
+        .unwrap_or_default()
     };
     for i in 0..MAX_CACHES + 3 {
       p.cache.shelve().unwrap();

@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, hash::Hash, path::Path};
+use std::{
+  collections::BTreeMap,
+  hash::Hash,
+  path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -42,7 +46,9 @@ pub struct ProjectRoot {
 #[derive(Serialize, Deserialize, Debug)]
 struct ProjectDependencies {
   root: PackageDependencies,
-  workspaces: BTreeMap<String, (String, String, PackageDependencies)>,
+  workspaces: BTreeMap<String, (String, String, PathBuf, PackageDependencies)>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  catalogs: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pnpm_workspace: Option<String>,
 }
@@ -60,11 +66,13 @@ impl Hashable for ProjectRoot {
             (
               v.original.name.clone().unwrap_or_default(),
               v.original.version.clone().unwrap_or_default(),
+              v.base_dir.clone(),
               v.dependencies.clone(),
             ),
           )
         })
         .collect::<BTreeMap<_, _>>(),
+      catalogs: self.original.catalogs.clone(),
       pnpm_workspace: self.pnpm_workspace.clone(),
     };
     serde_json::to_string(base).map_err(to_error)
@@ -104,9 +112,7 @@ impl ProjectRoot {
     let workspaces = Workspaces::new(base_dir.as_ref().to_path_buf(), kind, patterns);
     let mut workspace_map = BTreeMap::<String, WorkspacePackage>::new();
     for path in workspaces.packages.iter() {
-      if let Ok(w) =
-        WorkspacePackage::new(path, kind).and_then(|w| w.validate_package_json_fields(path))
-      {
+      if let Ok(w) = WorkspacePackage::new(path, kind) {
         let (name, fallback) = w.get_package_name();
         if workspace_map.get(&name).is_none() {
           workspace_map.insert(name, w);

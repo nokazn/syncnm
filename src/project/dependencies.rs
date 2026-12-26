@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
   lib::{is_valid_base_dir, Dependencies},
-  package_json::{to_package_json_path, PackageJson},
+  package_json::PackageJson,
   package_manager::PackageManagerKind,
 };
 
@@ -60,21 +60,6 @@ impl WorkspacePackage {
       kind,
       dependencies: PackageDependencies::new(original),
     })
-  }
-
-  pub fn validate_package_json_fields(self, base_dir: impl AsRef<Path>) -> Result<Self> {
-    let package_json_path = to_package_json_path(&base_dir);
-    match self.kind {
-      PackageManagerKind::Yarn
-        if self.original.name.is_none() || self.original.version.is_none() =>
-      {
-        Err(Error::InvalidPackageJsonFieldsForYarn(package_json_path).into())
-      }
-      PackageManagerKind::Bun if self.original.name.is_none() => {
-        Err(Error::InvalidPackageJsonFieldsForBun(package_json_path).into())
-      }
-      _ => Ok(self),
-    }
   }
 
   pub fn get_package_name(&self) -> (String, String) {
