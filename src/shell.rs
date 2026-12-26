@@ -15,11 +15,8 @@ if [[ ";${PROMPT_COMMAND[*]:-};" != *_syncnm_hook* ]]; then
   if [[ "$(declare -p PROMPT_COMMAND 2>&1)" == "declare -a"* ]]; then
     PROMPT_COMMAND+=(_syncnm_hook)
   else
-    # a trailing separator followed by `;` is a syntax error
-    while [[ "${PROMPT_COMMAND:-}" == *[$' \t\n;'] ]]; do
-      PROMPT_COMMAND="${PROMPT_COMMAND%?}"
-    done
-    PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND;}_syncnm_hook"
+    # `;` doesn't work after a comment or another `;`
+    PROMPT_COMMAND+=$'\n_syncnm_hook'
   fi
 fi
 "#;
