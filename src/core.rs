@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::{
+  env::current_dir,
+  io::ErrorKind,
+  path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 
@@ -70,6 +74,11 @@ pub fn run(base_dir: impl AsRef<Path>, cache_dir: Option<PathBuf>) -> Result<Out
 /// Sync node_modules of the enabled project which contains `dir`.
 /// This is called every time the prompt is displayed, so the same error is returned only once.
 pub fn run_auto(dir: impl AsRef<Path>) -> Result<Outcome> {
+  let dir = dir.as_ref();
+  // the current directory of the shell may have been removed by another process
+  if dir.is_relative() && current_dir().is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+    return Ok(Outcome::UpToDate);
+  }
   let dir = normalize_dir(dir)?;
   let (base_dir, config) = match Registry::new()?.find(&dir)? {
     Some(project) => project,
