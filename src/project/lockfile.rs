@@ -33,6 +33,16 @@ impl Lockfile {
     Lockfile::try_to_read_lockfile(base_dir).map(|(kind, path)| Self { kind, path })
   }
 
+  /// Find a lockfile for the specified package manager, ignoring the others
+  pub fn find(base_dir: impl AsRef<Path>, kind: PackageManagerKind) -> Option<Self> {
+    kind
+      .to_lockfile_names()
+      .iter()
+      .map(|name| base_dir.as_ref().join(name))
+      .find(|path| path.exists())
+      .map(|path| Self { kind, path })
+  }
+
   fn try_to_read_lockfile(base_dir: PathBuf) -> Result<(PackageManagerKind, PathBuf)> {
     let kinds = PackageManagerKind::iter()
       .filter_map(|kind| {

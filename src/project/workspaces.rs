@@ -58,7 +58,7 @@ impl Workspaces {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
-struct PnpmWorkspace {
+pub struct PnpmWorkspace {
   packages: Option<Vec<String>>,
 }
 
@@ -68,6 +68,10 @@ impl PnpmWorkspace {
     let contents = Self::read_to_string(&file_paths)?;
     serde_yaml::from_str::<Self>(&contents)
       .map_err(|error| Error::Parse(file_paths.to_vec(), error.to_string()).into())
+  }
+
+  pub fn read(base_dir: impl AsRef<Path>) -> Result<String> {
+    Self::read_to_string(&Self::to_pnpm_workspace(base_dir))
   }
 
   fn to_pnpm_workspace(base_dir: impl AsRef<Path>) -> [PathBuf; 2] {

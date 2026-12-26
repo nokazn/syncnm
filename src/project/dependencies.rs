@@ -19,6 +19,10 @@ pub struct PackageDependencies {
   pub peer_dependencies: Dependencies,
   pub overrides: Dependencies,
   pub optional_dependencies: Dependencies,
+  #[serde(default, skip_serializing_if = "Dependencies::is_empty")]
+  pub resolutions: Dependencies,
+  #[serde(default, skip_serializing_if = "Dependencies::is_empty")]
+  pub pnpm: Dependencies,
 }
 
 impl PackageDependencies {
@@ -28,6 +32,8 @@ impl PackageDependencies {
       dev_dependencies: raw.devDependencies.unwrap_or_default(),
       peer_dependencies: raw.peerDependencies.unwrap_or_default(),
       optional_dependencies: raw.optionalDependencies.unwrap_or_default(),
+      resolutions: raw.resolutions.unwrap_or_default(),
+      pnpm: raw.pnpm.unwrap_or_default(),
       overrides: raw.overrides.unwrap_or_default(),
     }
   }

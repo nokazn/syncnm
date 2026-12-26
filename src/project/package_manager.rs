@@ -1,4 +1,9 @@
-use std::{path::Path, process::Command, vec};
+use std::{
+  io::{self, IsTerminal},
+  path::Path,
+  process::{Command, Stdio},
+  vec,
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -17,16 +22,21 @@ pub struct PackageManager {
 impl From<PackageManagerKind> for PackageManager {
   fn from(value: PackageManagerKind) -> Self {
     match value {
-      PackageManagerKind::Npm => {
-        PackageManager::new("npm", "install", vec!["package-lock.json"], Some("npm"))
-      }
+      PackageManagerKind::Npm => PackageManager::new(
+        "npm",
+        "install",
+        vec!["npm-shrinkwrap.json", "package-lock.json"],
+        Some("npm"),
+      ),
       PackageManagerKind::Yarn => {
         PackageManager::new("yarn", "install", vec!["yarn.lock"], Some("yarn"))
       }
       PackageManagerKind::Pnpm => {
         PackageManager::new("pnpm", "install", vec!["pnpm-lock.yaml"], Some("pnpm"))
       }
-      PackageManagerKind::Bun => PackageManager::new("bun", "install", vec!["bun.lockb"], None),
+      PackageManagerKind::Bun => {
+        PackageManager::new("bun", "install", vec!["bun.lock", "bun.lockb"], None)
+      }
     }
   }
 }
@@ -48,28 +58,40 @@ impl PackageManager {
     }
   }
 
+  fn to_install_command(&self) -> Command {
+    #[cfg(not(windows))]
+    let mut command = Command::new(&self.executable_name);
+    // package managers are batch files on Windows except for Bun
+    #[cfg(windows)]
+    let mut command = {
+      let mut command = Command::new("cmd");
+      command.arg("/C").arg(&self.executable_name);
+      command
+    };
+    command.arg(&self.install_sub_command);
+    command
+  }
+
+  /// Run the install command, whose output is displayed as is
   pub fn execute_install(self, base_dir: impl AsRef<Path>) -> Result<()> {
     let base_dir = base_dir.as_ref().to_path_buf();
-    let to_error = |message: String| {
-      Error::FailedToInstallDependencies(self.clone(), base_dir.clone(), message).into()
-    };
-    let output = Command::new(&self.executable_name)
-      .arg(&self.install_sub_command)
-      .current_dir(&base_dir)
-      .output()
-      .map_err(|error| to_error(error.to_string()))?;
-
-    // TODO: stream
-    let text = String::from_utf8_lossy(&output.stdout);
-    println!("{}", text);
-
-    if output.status.success() {
-      Ok(())
+    // don't let the command consume the input for a shell when it's not a terminal
+    let stdin = if io::stdin().is_terminal() {
+      Stdio::inherit()
     } else {
-      Err(to_error(
-        String::from_utf8_lossy(&output.stderr).to_string(),
-      ))
-    }
+      Stdio::null()
+    };
+    let message = match self
+      .to_install_command()
+      .current_dir(&base_dir)
+      .stdin(stdin)
+      .status()
+    {
+      Ok(status) if status.success() => return Ok(()),
+      Ok(status) => status.to_string(),
+      Err(error) => error.to_string(),
+    };
+    Err(Error::FailedToInstallDependencies(self, base_dir, message).into())
   }
 }
 

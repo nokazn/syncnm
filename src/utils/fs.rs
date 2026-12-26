@@ -44,30 +44,20 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
   fs::rename(&from, &to).map_err(to_error)
 }
 
-#[cfg(unix)]
-pub fn create_symlink(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
-  let to = to.as_ref().to_path_buf();
-  let parent = &to.parent().ok_or(Error::NoEntry(vec![to.clone()]))?;
-  make_dir_if_not_exists(parent)?;
-  fs::remove_dir_all(&to).unwrap_or_default();
-  std::os::unix::fs::symlink(&from, &to).map_err(to_error)
-}
-
-#[cfg(windows)]
-pub fn create_symlink(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
-  let to = to.as_ref().to_path_buf();
-  let parent = &to.parent().ok_or(Error::NoEntry(vec![to.clone()]))?;
-  make_dir_if_not_exists(parent)?;
-  fs::remove_dir_all(&to).unwrap_or_default();
-  std::os::windows::fs::symlink_dir(&from, &to).map_err(to_error)
-}
-
 pub fn read_to_string(file_path: impl AsRef<Path>) -> Result<String> {
   fs::read_to_string(file_path).map_err(to_error)
 }
 
-pub fn write(file_path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
-  fs::write(&file_path, &contents).map_err(to_error)
+/// Write via a temporary file so that other processes never read incomplete contents
+pub fn write_atomic(file_path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
+  let file_path = file_path.as_ref();
+  let temp_path = file_path.with_extension("tmp");
+  fs::write(&temp_path, &contents).map_err(to_error)?;
+  fs::rename(&temp_path, file_path).map_err(to_error)
+}
+
+pub fn remove_dir_all(dir: impl AsRef<Path>) -> Result<()> {
+  fs::remove_dir_all(dir).map_err(to_error)
 }
 
 #[cfg(test)]
@@ -193,76 +183,6 @@ mod tests {
         assert!(to.exists());
       })?;
 
-      Ok(())
-    });
-
-    fs::remove_dir_all(&base_dir).unwrap();
-    assert!(result.is_ok());
-  }
-
-  // TODO* fix this test for windows
-  #[test]
-  #[cfg(not(windows))]
-  #[serial_test::serial]
-
-  fn test_create_symlink() {
-    let base_dir = temp_dir()
-      .canonicalize()
-      .unwrap()
-      .join("fs/test_create_symlink");
-    make_dir_if_not_exists(&base_dir).unwrap();
-
-    let result = try_to_run_in_base_dir(&base_dir, || {
-      let base_dir1 = base_dir.join(clean_path_separator("foo/bar"));
-      make_dir_if_not_exists(&base_dir1)?;
-      let from = base_dir1.join("file1");
-      fs::File::create(&from).map_err(to_error)?;
-      let to = base_dir1.join("file2");
-      convert_panic_to_result(|| {
-        assert!(from.is_file());
-        assert!(!to.exists());
-      })?;
-      create_symlink(&from, &to)?;
-      convert_panic_to_result(|| {
-        assert!(from.is_file());
-        assert!(to.is_symlink());
-      })?;
-
-      // create destination parent directory if not exists
-      let base_dir2 = base_dir.join("baz");
-      let to = base_dir2.join("file3");
-      convert_panic_to_result(|| {
-        assert!(!base_dir2.exists());
-        assert!(from.is_file());
-        assert!(!to.exists());
-      })?;
-      create_symlink(&from, &to)?;
-      convert_panic_to_result(|| {
-        assert!(base_dir2.is_dir());
-        assert!(from.is_file());
-        assert!(to.is_symlink());
-      })?;
-
-      // overwrite destination
-      let from = base_dir2.join("file4");
-      fs::File::create(&from).map_err(to_error)?;
-      convert_panic_to_result(|| {
-        assert!(from.is_file());
-        assert!(to.is_symlink());
-        assert_ne!(
-          from.canonicalize().unwrap(),
-          to.read_link().unwrap().canonicalize().unwrap()
-        );
-      })?;
-      create_symlink(&from, &to)?;
-      convert_panic_to_result(|| {
-        assert!(from.exists());
-        assert!(to.is_symlink());
-        assert_eq!(
-          from.canonicalize().unwrap(),
-          to.read_link().unwrap().canonicalize().unwrap()
-        );
-      })?;
       Ok(())
     });
 

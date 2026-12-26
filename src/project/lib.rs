@@ -7,7 +7,7 @@ use strum::IntoEnumIterator;
 
 use crate::{
   errors::{to_error, Error},
-  project::workspaces::Workspaces,
+  project::workspaces::{PnpmWorkspace, Workspaces},
   utils::hash::Hashable,
 };
 
@@ -36,12 +36,16 @@ pub struct ProjectRoot {
   pub kind: PackageManagerKind,
   root: PackageDependencies,
   workspaces: BTreeMap<String, WorkspacePackage>,
+  /// Contents of pnpm-workspace.yaml, which may have `overrides`, `catalog` and so on
+  pnpm_workspace: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 struct ProjectDependencies {
   root: PackageDependencies,
   workspaces: BTreeMap<String, (String, String, PackageDependencies)>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pnpm_workspace: Option<String>,
 }
 
 impl Hashable for ProjectRoot {
@@ -62,6 +66,7 @@ impl Hashable for ProjectRoot {
           )
         })
         .collect::<BTreeMap<_, _>>(),
+      pnpm_workspace: self.pnpm_workspace.clone(),
     };
     serde_json::to_string(base).map_err(to_error)
   }
@@ -77,11 +82,19 @@ impl ProjectRoot {
         kind,
         root: PackageDependencies::new(original.clone()),
         workspaces: Self::resolve_workspaces(&base_dir, kind, original.workspaces),
+        pnpm_workspace: match kind {
+          PackageManagerKind::Pnpm => PnpmWorkspace::read(&base_dir).ok(),
+          _ => None,
+        },
       }
       .validate_package_json_fields(&base_dir)
     } else {
       Err(Error::NoLockfile(base_dir.as_ref().to_path_buf()).into())
     }
+  }
+
+  pub fn has_workspaces(&self) -> bool {
+    !self.workspaces.is_empty()
   }
 
   fn resolve_workspaces(
@@ -154,11 +167,7 @@ impl ProjectRoot {
           .is_empty()
           && !self.original.private.unwrap_or_default() =>
       {
-        Err(
-          Error::InvalidPackageJsonPrivateForYarn(to_package_json_path(&base_dir))
-            .log_error(None)
-            .into(),
-        )
+        Err(Error::InvalidPackageJsonPrivateForYarn(to_package_json_path(&base_dir)).into())
       }
       _ => Ok(self),
     }
@@ -360,6 +369,7 @@ mod tests {
               ..Default::default()
             },
           ),
+          pnpm_workspace: None,
         })
       }
     },
@@ -406,6 +416,7 @@ mod tests {
               ..Default::default()
             },
           ),
+          pnpm_workspace: None,
         })
       }
     },
@@ -445,6 +456,7 @@ mod tests {
               ..Default::default()
             },
           ),
+          pnpm_workspace: None,
         })
       }
     },
@@ -488,6 +500,7 @@ mod tests {
               ..Default::default()
             },
           ),
+          pnpm_workspace: None,
         })
       }
     },
