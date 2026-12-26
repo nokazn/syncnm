@@ -35,6 +35,12 @@ pub struct MetadataContents {
   pub caches: HashMap<Hash, CacheMeta>,
 }
 
+impl MetadataContents {
+  pub fn has_errors(&self) -> bool {
+    self.failed_hash_key.is_some() || self.last_error.is_some()
+  }
+}
+
 #[derive(PartialEq, Clone, Debug, Default)]
 pub struct Metadata {
   pub contents: HashMap<DirKey, MetadataContents>,

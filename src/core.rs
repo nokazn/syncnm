@@ -93,7 +93,7 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
   let skip = || -> Result<Option<Outcome>> {
     let state = cache.state()?;
     if cache.is_current(&state, &key) {
-      if state.failed_hash_key.is_some() || state.last_error.is_some() {
+      if state.has_errors() {
         cache.clear_errors()?;
       }
       Ok(Some(Outcome::UpToDate))

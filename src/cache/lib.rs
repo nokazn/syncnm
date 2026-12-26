@@ -88,8 +88,15 @@ impl Cache {
 
   /// Whether the dependencies of `key` are installed in node_modules
   pub fn is_current(&self, state: &MetadataContents, key: &Hash) -> bool {
-    state.current_hash_key.as_ref() == Some(key)
-      && (self.target_dir.is_dir() || state.fingerprint.is_none())
+    if state.current_hash_key.as_ref() != Some(key) {
+      return false;
+    }
+    // An error left here means that dependencies were different from `key` or unknown after the last
+    // sync. If node_modules was changed as well, it may have been installed for them by hand.
+    if state.has_errors() && generate_fingerprint(&self.target_dir) != state.fingerprint {
+      return false;
+    }
+    self.target_dir.is_dir() || state.fingerprint.is_none()
   }
 
   /// Move the current node_modules to the cache directory, and return its key.
