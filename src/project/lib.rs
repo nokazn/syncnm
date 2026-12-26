@@ -1,7 +1,6 @@
 use std::{collections::BTreeMap, hash::Hash, path::Path};
 
 use anyhow::Result;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 
@@ -14,7 +13,7 @@ use crate::{
 use super::{
   dependencies::{PackageDependencies, WorkspacePackage},
   package_json::{to_package_json_path, PackageJson},
-  package_manager::PackageManagerKind,
+  package_manager::{PackageManager, PackageManagerKind},
 };
 
 pub type Dependencies = BTreeMap<String, String>;
@@ -123,37 +122,15 @@ impl ProjectRoot {
     original: &PackageJson,
     kind: Option<PackageManagerKind>,
   ) -> Option<PackageManagerKind> {
-    let package_manager = match &original.packageManager {
-      Some(package_manager) => package_manager,
-      None => return kind,
-    };
-    let regex = {
-      let package_managers = PackageManagerKind::iter()
-        .filter_map(|kind| kind.to_corepack_name())
-        .collect::<Vec<_>>()
-        .join("|");
-      let s = r"^(".to_owned() + &package_managers + r")(?:@.+)?";
-      match Regex::new(&s) {
-        Ok(r) => r,
-        Err(_) => return kind,
-      }
-    };
-    match regex
-      .captures(package_manager)
-      .and_then(|c| c.get(1))
-      .map(|m| m.as_str())
-    {
-      Some(p) => PackageManagerKind::iter()
-        .find(|kind| {
-          if let Some(name) = kind.to_corepack_name() {
-            name == p
-          } else {
-            false
-          }
-        })
-        .or(kind),
-      None => kind,
-    }
+    original
+      .packageManager
+      .as_ref()
+      .and_then(|package_manager| {
+        // `<name>@<version>`
+        let name = package_manager.split('@').next()?;
+        PackageManagerKind::iter().find(|kind| PackageManager::from(*kind).executable_name == name)
+      })
+      .or(kind)
   }
 
   fn validate_package_json_fields(self, base_dir: impl AsRef<Path>) -> Result<Self> {
@@ -309,9 +286,9 @@ mod tests {
       input: ("pnpm@8", Some(PackageManagerKind::Bun)),
       expected: Some(PackageManagerKind::Pnpm),
     },
-    "bun_is_not_supported_by_corepack" => ResolvePackageManagerKindTestCase {
+    "bun" => ResolvePackageManagerKindTestCase {
       input: ("bun", Some(PackageManagerKind::Npm)),
-      expected: Some(PackageManagerKind::Npm),
+      expected: Some(PackageManagerKind::Bun),
     },
   );
 
