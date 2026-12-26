@@ -101,7 +101,7 @@ mod tests {
   use std::{collections::HashMap, fs, path::PathBuf};
 
   use crate::{
-    test_each,
+    test_each_serial,
     utils::{
       fs::exists_dir,
       path::{clean_path_separator, to_absolute_path},
@@ -142,7 +142,7 @@ mod tests {
     result.map_err(|error| panic!("{:?}", error)).unwrap();
   }
 
-  test_each!(
+  test_each_serial!(
     test_cache_new,
     test_cache_new_each,
     "1" => CacheNewTestCase {

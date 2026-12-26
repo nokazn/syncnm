@@ -40,8 +40,6 @@
             just
             openssl.dev
             libiconv
-          ] ++ lib.optionals stdenv.isDarwin [
-            darwin.apple_sdk.frameworks.Security
           ];
           RUST_SRC_PATH = rustPlatform.rustLibSrc;
           OPENSSL_INCLUDE_DIR = (
