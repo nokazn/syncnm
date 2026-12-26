@@ -203,15 +203,21 @@ fn test_hook_bash() {
   env.syncnm("project", &["install"]);
   let script = format!(
     r#"
-PROMPT_COMMAND='true; '
 eval "$('{0}' hook bash)"
 eval "$('{0}' hook bash)"
-echo "$PROMPT_COMMAND"
+prompt() {{
+  local status=$? command
+  for command in "${{PROMPT_COMMAND[@]}}"; do
+    (exit "$status")
+    eval "$command"
+    status=$?
+  done
+  return "$status"
+}}
+(exit 3); prompt; echo "status=$?"
 printf b > package-lock.json
-(exit 3)
-eval "$PROMPT_COMMAND"
-_syncnm_hook
-(exit 3); _syncnm_hook; echo "status=$?"
+(exit 4); prompt; echo "status=$?"
+(exit 5); prompt; echo "status=$?"
 "#,
     env!("CARGO_BIN_EXE_syncnm")
   );
@@ -220,10 +226,12 @@ _syncnm_hook
     .args(["-c", &script])
     .output()
     .unwrap();
-  assert_eq!(
-    String::from_utf8_lossy(&output.stdout),
-    "true;_syncnm_hook\nstatus=3\n"
-  );
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  let statuses: Vec<_> = stdout
+    .lines()
+    .filter(|line| line.starts_with("status="))
+    .collect();
+  assert_eq!(statuses, ["status=3", "status=4", "status=5"]);
   assert_eq!(env.calls(), 2);
   assert!(env.installed("b"));
 }
