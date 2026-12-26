@@ -105,7 +105,11 @@ pub fn run_auto(dir: impl AsRef<Path>) -> Result<Outcome> {
 
 fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
   let (project_root, lockfile) = resolve_project(base_dir)?;
-  let key = generate_cache_key(base_dir, lockfile.as_ref(), &project_root)?;
+  let key = cache.resolve_alias(generate_cache_key(
+    base_dir,
+    lockfile.as_ref(),
+    &project_root,
+  )?)?;
 
   let skip = || -> Result<Option<Outcome>> {
     let state = cache.state()?;
@@ -171,15 +175,25 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
     .and_then(|_| package_manager.execute_install(base_dir));
 
   // a lockfile may updated after executing install
+  let had_lockfile = lockfile.is_some();
   let lockfile = Lockfile::find(base_dir, project_root.kind);
-  let key = generate_cache_key(base_dir, lockfile.as_ref(), &project_root).unwrap_or(key);
+  let key_before = key;
+  let key = generate_cache_key(base_dir, lockfile.as_ref(), &project_root)
+    .unwrap_or_else(|_| key_before.clone());
   match result {
     Ok(()) => {
       cache.save(&key)?;
+      // Without this, discarding changes of the lockfile would run the installation again.
+      // A removed lockfile is an exception, because it should be generated.
+      if had_lockfile && key_before != key {
+        cache.add_alias(key_before, key)?;
+      }
       Ok(Outcome::Installed)
     }
     Err(error) => {
-      cache.abort_install(&key, shelved.as_ref())?;
+      if let Err(error) = cache.abort_install(&key, shelved.as_ref()) {
+        log::error!("Failed to clean up after the installation: {error}");
+      }
       Err(error)
     }
   }

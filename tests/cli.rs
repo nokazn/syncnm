@@ -25,6 +25,7 @@ if [ -e "$HOME/slow" ]; then
   sleep 5
 fi
 mkdir -p "node_modules/$(cat package-lock.json)"
+[ ! -e "$HOME/rewrite" ] || printf ' ' >> package-lock.json
 date +%N > node_modules/.package-lock.json
 "#;
 
@@ -177,7 +178,9 @@ fn test_failure() {
   env.lock("b");
   fs::write(env.path("offline"), "").unwrap();
 
-  assert!(!env.auto().status.success());
+  let output = env.auto();
+  assert!(!output.status.success());
+  let stderr = String::from_utf8_lossy(&output.stderr);
   assert_eq!(env.calls(), 2);
   assert!(env.installed("a"));
   assert!(!env.installed("partial"));
@@ -187,7 +190,13 @@ fn test_failure() {
 
   // retry explicitly
   fs::remove_file(env.path("offline")).unwrap();
-  assert!(env.syncnm("project", &["run"]).status.success());
+  let project = env.path("project").canonicalize().unwrap();
+  let retry = format!("syncnm run {}", project.display());
+  assert!(stderr.contains(&retry), "{stderr}");
+  assert!(env
+    .syncnm("", &["run", project.to_str().unwrap()])
+    .status
+    .success());
   assert_eq!(env.calls(), 3);
   assert!(env.installed("b"));
 }
@@ -366,4 +375,52 @@ fn test_dependencies_not_in_lockfile() {
   env.auto();
   assert_eq!(env.calls(), 4);
   assert!(is_silent(&env.auto()));
+}
+
+#[test]
+fn test_lockfile_rewritten_by_install() {
+  let env = Env::new();
+  fs::write(env.path("rewrite"), "").unwrap();
+  fs::write(
+    env.path("project/package.json"),
+    r#"{ "packageManager": "npm@10.0.0" }"#,
+  )
+  .unwrap();
+  env.syncnm("project", &["install"]);
+  env.lock("b");
+  env.auto();
+  assert_eq!(env.calls(), 2);
+  // discard the change of the lockfile
+  for name in ["b", "a", "b"] {
+    env.lock(name);
+    env.auto();
+    assert!(env.installed(name));
+  }
+  assert_eq!(env.calls(), 2);
+
+  // a removed lockfile is generated again
+  fs::remove_file(env.path("project/package-lock.json")).unwrap();
+  env.auto();
+  assert_eq!(env.calls(), 3);
+}
+
+#[test]
+fn test_workspaces_with_braces() {
+  let env = Env::new();
+  let root = env.path("project");
+  fs::create_dir_all(root.join("packages/a")).unwrap();
+  fs::write(root.join("packages/a/package.json"), "{}").unwrap();
+  fs::write(
+    root.join("package.json"),
+    r#"{ "workspaces": ["packages/{a,b}"] }"#,
+  )
+  .unwrap();
+  env.syncnm("project", &["install"]);
+  fs::write(
+    root.join("packages/a/package.json"),
+    r#"{ "dependencies": { "b": "1.0.0" } }"#,
+  )
+  .unwrap();
+  env.auto();
+  assert_eq!(env.calls(), 2);
 }

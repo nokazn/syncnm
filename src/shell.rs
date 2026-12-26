@@ -37,6 +37,17 @@ function _syncnm_hook --on-event fish_prompt
 end
 "#;
 
+/// Quote a path to be used as an argument of a command
+pub fn quote_path(path: impl AsRef<Path>) -> String {
+  let path = path.as_ref().to_string_lossy();
+  let is_safe = |c: char| c.is_alphanumeric() || "/\\:._-".contains(c);
+  if path.chars().all(is_safe) {
+    path.to_string()
+  } else {
+    format!("'{}'", path.replace('\'', r"'\''"))
+  }
+}
+
 #[derive(EnumIter, EnumString, IntoStaticStr, Clone, Copy, Debug, PartialEq)]
 #[strum(serialize_all = "lowercase")]
 pub enum Shell {

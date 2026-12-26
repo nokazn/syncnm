@@ -91,6 +91,17 @@ impl Cache {
     Ok(Metadata::new(&self.cache_dir)?.get(&self.base_dir))
   }
 
+  /// Convert `key` to that of node_modules which was installed from it, if any
+  pub fn resolve_alias(&self, key: Hash) -> Result<Hash> {
+    Ok(self.state()?.aliases.remove(&key).unwrap_or(key))
+  }
+
+  pub fn add_alias(&self, key: Hash, installed: Hash) -> Result<()> {
+    self.update(|state| {
+      state.aliases.insert(key, installed);
+    })
+  }
+
   fn update<T>(&self, f: impl FnOnce(&mut MetadataContents) -> T) -> Result<T> {
     Metadata::update(&self.cache_dir, &self.base_dir, f)
   }
@@ -191,6 +202,9 @@ impl Cache {
         .map(|(k, _)| k.clone())
         .collect_vec();
       state.caches.retain(|k, _| !expired.contains(k));
+      state
+        .aliases
+        .retain(|k, installed| k != key && !expired.contains(installed));
       expired
     })?;
     // `key` is in use now, so the cache for it is outdated if exists

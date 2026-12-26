@@ -88,7 +88,7 @@ impl ProjectRoot {
         original: original.clone(),
         kind,
         root: PackageDependencies::new(original.clone()),
-        workspaces: Self::resolve_workspaces(&base_dir, kind, original.workspaces),
+        workspaces: Self::resolve_workspaces(&base_dir, kind, original.workspaces)?,
         pnpm_workspace: match kind {
           PackageManagerKind::Pnpm => PnpmWorkspace::read(&base_dir).ok(),
           _ => None,
@@ -101,27 +101,40 @@ impl ProjectRoot {
   }
 
   pub fn has_workspaces(&self) -> bool {
-    !self.workspaces.is_empty()
+    // see patterns as well, because some of them may not be supported by syncnm
+    let has_patterns = match &self.pnpm_workspace {
+      Some(contents) => PnpmWorkspace::has_packages(contents),
+      None => self
+        .original
+        .workspaces
+        .as_ref()
+        .is_some_and(|w| !w.is_empty()),
+    };
+    has_patterns || !self.workspaces.is_empty()
   }
 
   fn resolve_workspaces(
     base_dir: impl AsRef<Path>,
     kind: PackageManagerKind,
     patterns: Option<Vec<String>>,
-  ) -> BTreeMap<String, WorkspacePackage> {
+  ) -> Result<BTreeMap<String, WorkspacePackage>> {
     let workspaces = Workspaces::new(base_dir.as_ref().to_path_buf(), kind, patterns);
     let mut workspace_map = BTreeMap::<String, WorkspacePackage>::new();
     for path in workspaces.packages.iter() {
-      if let Ok(w) = WorkspacePackage::new(path, kind) {
-        let (name, fallback) = w.get_package_name();
-        if workspace_map.get(&name).is_none() {
-          workspace_map.insert(name, w);
-        } else {
-          workspace_map.insert(fallback, w);
-        }
+      let w = match WorkspacePackage::new(path, kind) {
+        Ok(w) => w,
+        // the same as the root, don't install with broken package.json
+        Err(error) if matches!(error.downcast_ref(), Some(Error::Parse(..))) => return Err(error),
+        Err(_) => continue,
       };
+      let (name, fallback) = w.get_package_name();
+      if workspace_map.get(&name).is_none() {
+        workspace_map.insert(name, w);
+      } else {
+        workspace_map.insert(fallback, w);
+      }
     }
-    workspace_map
+    Ok(workspace_map)
   }
 
   fn resolve_package_manager_kind(

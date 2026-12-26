@@ -32,6 +32,10 @@ pub struct MetadataContents {
   pub fingerprint: Option<Hash>,
   #[serde(default)]
   pub caches: HashMap<Hash, CacheMeta>,
+  /// Keys before installations which updated the lockfile, and those after them.
+  /// Both of them are satisfied by the same node_modules.
+  #[serde(default)]
+  pub aliases: HashMap<Hash, Hash>,
 }
 
 fn to_project_key(base_dir: impl AsRef<Path>) -> String {

@@ -74,6 +74,13 @@ impl PnpmWorkspace {
     Self::read_to_string(&Self::to_pnpm_workspace(base_dir))
   }
 
+  /// Whether the contents have patterns for packages. Unknown contents are regarded as having them.
+  pub fn has_packages(contents: &str) -> bool {
+    serde_yaml::from_str::<Self>(contents)
+      .map(|workspace| workspace.packages.is_some_and(|p| !p.is_empty()))
+      .unwrap_or(true)
+  }
+
   fn to_pnpm_workspace(base_dir: impl AsRef<Path>) -> [PathBuf; 2] {
     const PNPM_WORKSPACE: [&str; 2] = ["pnpm-workspace.yaml", "pnpm-workspace.yml"];
     let base_dir = base_dir.as_ref().to_path_buf();

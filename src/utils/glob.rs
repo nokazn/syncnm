@@ -18,7 +18,7 @@ pub fn collect(
 ) -> Vec<PathBuf> {
   let collect = || {
     let mut entries = Vec::<PathBuf>::new();
-    for pattern in patterns.unwrap_or_default() {
+    for pattern in patterns.iter().flatten().flat_map(|p| expand_braces(p)) {
       if let (Some(matched), negate) = resolve_glob(pattern, enable_negate) {
         if negate {
           entries = entries
@@ -72,6 +72,43 @@ fn resolve_glob(pattern: String, enable_negate: bool) -> (Option<Vec<PathBuf>>, 
       (None, negate)
     }
   }
+}
+
+/// Expand `{a,b}`, which isn't supported by the glob crate
+fn expand_braces(pattern: &str) -> Vec<String> {
+  let mut depth = 0;
+  let mut start = 0;
+  let mut separators = Vec::<usize>::new();
+  for (i, char) in pattern.char_indices() {
+    match char {
+      '{' => {
+        if depth == 0 {
+          start = i;
+          separators = vec![i];
+        }
+        depth += 1;
+      }
+      ',' if depth == 1 => separators.push(i),
+      '}' if depth == 1 && separators.len() > 1 => {
+        separators.push(i);
+        return separators
+          .windows(2)
+          .flat_map(|range| {
+            let alternative = &pattern[range[0] + 1..range[1]];
+            expand_braces(&format!(
+              "{}{}{}",
+              &pattern[..start],
+              alternative,
+              &pattern[i + 1..]
+            ))
+          })
+          .collect();
+      }
+      '}' if depth > 0 => depth -= 1,
+      _ => {}
+    }
+  }
+  vec![pattern.to_string()]
 }
 
 /// Same as `glob` except that this doesn't enter node_modules, which can have a huge number of directories
@@ -269,6 +306,24 @@ mod tests {
       expected: vec![],
     },
   }
+
+  struct ExpandBracesTestCase {
+    input: &'static str,
+    expected: Vec<&'static str>,
+  }
+
+  test_each!(
+    test_expand_braces,
+    |case: ExpandBracesTestCase| assert_eq!(expand_braces(case.input), case.expected),
+    "none" => ExpandBracesTestCase { input: "packages/*", expected: vec!["packages/*"], },
+    "single" => ExpandBracesTestCase { input: "!{a,b}/*", expected: vec!["!a/*", "!b/*"], },
+    "multiple" => ExpandBracesTestCase {
+      input: "{a,b}/{c,d}",
+      expected: vec!["a/c", "a/d", "b/c", "b/d"],
+    },
+    "nested" => ExpandBracesTestCase { input: "a{b,{c,d}}", expected: vec!["ab", "ac", "ad"], },
+    "no_alternatives" => ExpandBracesTestCase { input: "{a}/{", expected: vec!["{a}/{"], },
+  );
 
   struct ParseNegateTestCase {
     input: (&'static str, bool),

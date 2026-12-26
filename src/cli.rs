@@ -12,7 +12,7 @@ use strum::IntoEnumIterator;
 use crate::{
   core::{self, Outcome, APP_NAME},
   errors::{to_error, Error},
-  shell::{Shell, SHELL_ENV},
+  shell::{quote_path, Shell, SHELL_ENV},
 };
 
 const INSTALL_CMD: &str = "install";
@@ -136,8 +136,8 @@ fn run_once(base_dir: &Path, cache_dir: Option<PathBuf>) -> Result<()> {
 
 fn run_auto(args: &ArgMatches) -> Result<()> {
   let outcome = core::run_auto(to_base_dir(args)).inspect_err(|error| {
-    if let Some(Error::FailedToInstallDependencies(..)) = error.downcast_ref() {
-      eprintln!("{APP_NAME}: not retried automatically until dependencies change. Run `{APP_NAME} {RUN_CMD}` to retry");
+    if let Some(Error::FailedToInstallDependencies(_, base_dir, _)) = error.downcast_ref() {
+      eprintln!("{APP_NAME}: not retried automatically until dependencies change. Run `{APP_NAME} {RUN_CMD} {}` to retry", quote_path(base_dir));
     }
   })?;
   match outcome {
