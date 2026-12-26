@@ -112,6 +112,8 @@ if [ -e "$HOME/fail" ]; then
   exit 1
 fi
 if [ -e "$HOME/slow" ] || [ -e "$HOME/cleanup" ]; then
+  # bash, which is /bin/sh on macOS, ignores SIGINT without a trap if the running child isn't killed by it
+  trap 'trap - INT; kill -INT $$' INT
   [ -e "$HOME/cleanup" ] && trap 'sleep 0.3; mkdir -p node_modules/partial; exit 130' INT
   mkdir -p node_modules/partial
   touch "$HOME/started"
