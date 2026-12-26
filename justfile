@@ -28,9 +28,9 @@ fmt-dprint *flags:
 
 lint watch="":
   if [[ "{{watch}}" == "--watch" ]]; then \
-    cargo watch -w src -x clippy; \
+    cargo watch -w src -x "clippy --all-targets"; \
   else \
-    cargo clippy; \
+    cargo clippy --all-targets; \
   fi
 
 test watch="":

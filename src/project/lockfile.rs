@@ -82,7 +82,7 @@ impl Lockfile {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{test_each, utils::hash::Hash};
+  use crate::{test_each_serial, utils::hash::Hash};
 
   struct NewTestCase {
     input: &'static str,
@@ -95,7 +95,7 @@ mod tests {
     assert_eq!(lockfile.path, case.expected.1);
   }
 
-  test_each!(
+  test_each_serial!(
     test_new,
     test_new_each,
     "npm" => NewTestCase {
@@ -136,6 +136,7 @@ mod tests {
   );
 
   #[test]
+  #[serial_test::serial]
   fn test_new_nope() -> Result<()> {
     let lockfile = Lockfile::new("tests/fixtures/lockfile/nope");
     assert_eq!(
@@ -146,6 +147,7 @@ mod tests {
   }
 
   #[test]
+  #[serial_test::serial]
   fn test_new_multiple() {
     let lockfile = Lockfile::new("tests/fixtures/lockfile/multiple");
     assert_eq!(
@@ -176,7 +178,7 @@ mod tests {
     assert_eq!(hash, Hash(case.expected.to_string()));
   }
 
-  test_each!(
+  test_each_serial!(
     test_generate_hash,
     test_generate_hash_each,
     "npm" => GenerateHashTestCase {
