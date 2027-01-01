@@ -1,20 +1,23 @@
-use std::{collections::BTreeMap, hash::Hash, path::Path};
+use std::{
+  collections::BTreeMap,
+  hash::Hash,
+  path::{Path, PathBuf},
+};
 
 use anyhow::Result;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 
 use crate::{
   errors::{to_error, Error},
-  project::workspaces::Workspaces,
+  project::workspaces::{PnpmWorkspace, Workspaces},
   utils::hash::Hashable,
 };
 
 use super::{
   dependencies::{PackageDependencies, WorkspacePackage},
   package_json::{to_package_json_path, PackageJson},
-  package_manager::PackageManagerKind,
+  package_manager::{PackageManager, PackageManagerKind},
 };
 
 pub type Dependencies = BTreeMap<String, String>;
@@ -36,12 +39,18 @@ pub struct ProjectRoot {
   pub kind: PackageManagerKind,
   root: PackageDependencies,
   workspaces: BTreeMap<String, WorkspacePackage>,
+  /// Contents of pnpm-workspace.yaml, which may have `overrides`, `catalog` and so on
+  pnpm_workspace: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 struct ProjectDependencies {
   root: PackageDependencies,
-  workspaces: BTreeMap<String, (String, String, PackageDependencies)>,
+  workspaces: BTreeMap<String, (String, String, PathBuf, PackageDependencies)>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  catalogs: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pnpm_workspace: Option<String>,
 }
 
 impl Hashable for ProjectRoot {
@@ -57,11 +66,14 @@ impl Hashable for ProjectRoot {
             (
               v.original.name.clone().unwrap_or_default(),
               v.original.version.clone().unwrap_or_default(),
+              v.base_dir.clone(),
               v.dependencies.clone(),
             ),
           )
         })
         .collect::<BTreeMap<_, _>>(),
+      catalogs: self.original.catalogs.clone(),
+      pnpm_workspace: self.pnpm_workspace.clone(),
     };
     serde_json::to_string(base).map_err(to_error)
   }
@@ -76,7 +88,11 @@ impl ProjectRoot {
         original: original.clone(),
         kind,
         root: PackageDependencies::new(original.clone()),
-        workspaces: Self::resolve_workspaces(&base_dir, kind, original.workspaces),
+        workspaces: Self::resolve_workspaces(&base_dir, kind, original.workspaces)?,
+        pnpm_workspace: match kind {
+          PackageManagerKind::Pnpm => PnpmWorkspace::read(&base_dir).ok(),
+          _ => None,
+        },
       }
       .validate_package_json_fields(&base_dir)
     } else {
@@ -84,63 +100,56 @@ impl ProjectRoot {
     }
   }
 
+  pub fn has_workspaces(&self) -> bool {
+    // see patterns as well, because some of them may not be supported by syncnm
+    let has_patterns = match &self.pnpm_workspace {
+      Some(contents) => PnpmWorkspace::has_packages(contents),
+      None => self
+        .original
+        .workspaces
+        .as_ref()
+        .is_some_and(|w| !w.is_empty()),
+    };
+    has_patterns || !self.workspaces.is_empty()
+  }
+
   fn resolve_workspaces(
     base_dir: impl AsRef<Path>,
     kind: PackageManagerKind,
     patterns: Option<Vec<String>>,
-  ) -> BTreeMap<String, WorkspacePackage> {
+  ) -> Result<BTreeMap<String, WorkspacePackage>> {
     let workspaces = Workspaces::new(base_dir.as_ref().to_path_buf(), kind, patterns);
     let mut workspace_map = BTreeMap::<String, WorkspacePackage>::new();
     for path in workspaces.packages.iter() {
-      if let Ok(w) =
-        WorkspacePackage::new(path, kind).and_then(|w| w.validate_package_json_fields(path))
-      {
-        let (name, fallback) = w.get_package_name();
-        if workspace_map.get(&name).is_none() {
-          workspace_map.insert(name, w);
-        } else {
-          workspace_map.insert(fallback, w);
-        }
+      let w = match WorkspacePackage::new(path, kind) {
+        Ok(w) => w,
+        // the same as the root, don't install with broken package.json
+        Err(error) if matches!(error.downcast_ref(), Some(Error::Parse(..))) => return Err(error),
+        Err(_) => continue,
       };
+      let (name, fallback) = w.get_package_name();
+      if workspace_map.get(&name).is_none() {
+        workspace_map.insert(name, w);
+      } else {
+        workspace_map.insert(fallback, w);
+      }
     }
-    workspace_map
+    Ok(workspace_map)
   }
 
   fn resolve_package_manager_kind(
     original: &PackageJson,
     kind: Option<PackageManagerKind>,
   ) -> Option<PackageManagerKind> {
-    let package_manager = match &original.packageManager {
-      Some(package_manager) => package_manager,
-      None => return kind,
-    };
-    let regex = {
-      let package_managers = PackageManagerKind::iter()
-        .filter_map(|kind| kind.to_corepack_name())
-        .collect::<Vec<_>>()
-        .join("|");
-      let s = r"^(".to_owned() + &package_managers + r")(?:@.+)?";
-      match Regex::new(&s) {
-        Ok(r) => r,
-        Err(_) => return kind,
-      }
-    };
-    match regex
-      .captures(package_manager)
-      .and_then(|c| c.get(1))
-      .map(|m| m.as_str())
-    {
-      Some(p) => PackageManagerKind::iter()
-        .find(|kind| {
-          if let Some(name) = kind.to_corepack_name() {
-            name == p
-          } else {
-            false
-          }
-        })
-        .or(kind),
-      None => kind,
-    }
+    original
+      .packageManager
+      .as_ref()
+      .and_then(|package_manager| {
+        // `<name>@<version>`
+        let name = package_manager.split('@').next()?;
+        PackageManagerKind::iter().find(|kind| PackageManager::from(*kind).executable_name == name)
+      })
+      .or(kind)
   }
 
   fn validate_package_json_fields(self, base_dir: impl AsRef<Path>) -> Result<Self> {
@@ -154,11 +163,7 @@ impl ProjectRoot {
           .is_empty()
           && !self.original.private.unwrap_or_default() =>
       {
-        Err(
-          Error::InvalidPackageJsonPrivateForYarn(to_package_json_path(&base_dir))
-            .log_error(None)
-            .into(),
-        )
+        Err(Error::InvalidPackageJsonPrivateForYarn(to_package_json_path(&base_dir)).into())
       }
       _ => Ok(self),
     }
@@ -300,9 +305,9 @@ mod tests {
       input: ("pnpm@8", Some(PackageManagerKind::Bun)),
       expected: Some(PackageManagerKind::Pnpm),
     },
-    "bun_is_not_supported_by_corepack" => ResolvePackageManagerKindTestCase {
+    "bun" => ResolvePackageManagerKindTestCase {
       input: ("bun", Some(PackageManagerKind::Npm)),
-      expected: Some(PackageManagerKind::Npm),
+      expected: Some(PackageManagerKind::Bun),
     },
   );
 
@@ -360,6 +365,7 @@ mod tests {
               ..Default::default()
             },
           ),
+          pnpm_workspace: None,
         })
       }
     },
@@ -406,6 +412,7 @@ mod tests {
               ..Default::default()
             },
           ),
+          pnpm_workspace: None,
         })
       }
     },
@@ -445,6 +452,7 @@ mod tests {
               ..Default::default()
             },
           ),
+          pnpm_workspace: None,
         })
       }
     },
@@ -488,6 +496,7 @@ mod tests {
               ..Default::default()
             },
           ),
+          pnpm_workspace: None,
         })
       }
     },

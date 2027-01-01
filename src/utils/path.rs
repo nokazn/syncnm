@@ -31,6 +31,33 @@ pub fn to_absolute_path(path: impl AsRef<Path>) -> Result<PathBuf> {
   Ok(PathClean::clean(&absolute_path))
 }
 
+/// Convert to the unique path of an existing directory
+pub fn normalize_dir(dir: impl AsRef<Path>) -> Result<PathBuf> {
+  let dir = to_absolute_path(dir)?;
+  if !dir.is_dir() {
+    return Err(Error::NotDir(dir).into());
+  }
+  // `canonicalize` returns a UNC path on Windows, which cmd.exe doesn't support as the current directory
+  #[cfg(not(windows))]
+  let dir = dir
+    .canonicalize()
+    .map_err(|_| Error::NotAccessible(dir.clone()))?;
+  Ok(dir)
+}
+
+/// Same as `normalize_dir`, but `dir` may have been removed
+pub fn normalize_removed_dir(dir: impl AsRef<Path>) -> Result<PathBuf> {
+  let dir = to_absolute_path(dir)?;
+  let normalized = dir.ancestors().find_map(|ancestor| {
+    let rest = dir.strip_prefix(ancestor).ok()?;
+    // joining an empty path adds a trailing separator
+    normalize_dir(ancestor)
+      .ok()
+      .map(|ancestor| rest.components().fold(ancestor, |dir, c| dir.join(c)))
+  });
+  Ok(normalized.unwrap_or(dir))
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Hash, Clone)]
 pub struct DirKey(pub String);
 

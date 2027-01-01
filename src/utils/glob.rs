@@ -1,6 +1,9 @@
-use std::path::PathBuf;
+use std::{
+  fs,
+  path::{Path, PathBuf},
+};
 
-use glob::glob;
+use glob::{glob, MatchOptions, Pattern, PatternError};
 use itertools::Itertools;
 
 use crate::errors::Error;
@@ -15,7 +18,7 @@ pub fn collect(
 ) -> Vec<PathBuf> {
   let collect = || {
     let mut entries = Vec::<PathBuf>::new();
-    for pattern in patterns.unwrap_or_default() {
+    for pattern in patterns.iter().flatten().flat_map(|p| expand_braces(p)) {
       if let (Some(matched), negate) = resolve_glob(pattern, enable_negate) {
         if negate {
           entries = entries
@@ -41,6 +44,15 @@ pub fn collect(
 
 fn resolve_glob(pattern: String, enable_negate: bool) -> (Option<Vec<PathBuf>>, bool) {
   let (pattern, negate) = parse_negate(pattern, enable_negate);
+  if pattern.contains("**") {
+    return match walk(&pattern) {
+      Ok(entries) => (Some(entries), negate),
+      Err(error) => {
+        Error::InvalidGlobPattern(error.msg).log_warn(None);
+        (None, negate)
+      }
+    };
+  }
   match glob(&pattern) {
     Ok(entries) => {
       let entries = entries
@@ -60,6 +72,80 @@ fn resolve_glob(pattern: String, enable_negate: bool) -> (Option<Vec<PathBuf>>, 
       (None, negate)
     }
   }
+}
+
+/// Expand `{a,b}`, which isn't supported by the glob crate
+fn expand_braces(pattern: &str) -> Vec<String> {
+  let mut depth = 0;
+  let mut start = 0;
+  let mut separators = Vec::<usize>::new();
+  for (i, char) in pattern.char_indices() {
+    match char {
+      '{' => {
+        if depth == 0 {
+          start = i;
+          separators = vec![i];
+        }
+        depth += 1;
+      }
+      ',' if depth == 1 => separators.push(i),
+      '}' if depth == 1 && separators.len() > 1 => {
+        separators.push(i);
+        return separators
+          .windows(2)
+          .flat_map(|range| {
+            let alternative = &pattern[range[0] + 1..range[1]];
+            expand_braces(&format!(
+              "{}{}{}",
+              &pattern[..start],
+              alternative,
+              &pattern[i + 1..]
+            ))
+          })
+          .collect();
+      }
+      '}' if depth > 0 => depth -= 1,
+      _ => {}
+    }
+  }
+  vec![pattern.to_string()]
+}
+
+/// Same as `glob` except that this doesn't enter node_modules, which can have a huge number of directories
+fn walk(pattern: &str) -> Result<Vec<PathBuf>, PatternError> {
+  let pattern = pattern.trim_start_matches("./").trim_end_matches('/');
+  // the parent directory of the first component which has a special character
+  let base = pattern
+    .find(['*', '?', '['])
+    .and_then(|i| pattern[..i].rfind('/'))
+    .map(|i| &pattern[..=i])
+    .unwrap_or_default();
+  let pattern = Pattern::new(pattern)?;
+  let options = MatchOptions {
+    require_literal_separator: true,
+    ..MatchOptions::new()
+  };
+
+  let mut matched = Vec::<PathBuf>::new();
+  let mut dirs = vec![PathBuf::from(base)];
+  while let Some(dir) = dirs.pop() {
+    let target = if dir.as_os_str().is_empty() {
+      Path::new(".")
+    } else {
+      &dir
+    };
+    for entry in fs::read_dir(target).into_iter().flatten().flatten() {
+      let path = dir.join(entry.file_name());
+      if pattern.matches_path_with(&path, options) {
+        matched.push(path.clone());
+      }
+      if entry.file_type().is_ok_and(|t| t.is_dir()) && entry.file_name() != "node_modules" {
+        dirs.push(path);
+      }
+    }
+  }
+  matched.sort();
+  Ok(matched)
 }
 
 /// npm CLI [uses mimimatch](https://github.com/npm/cli/blob/latest/lib/workspaces/get-workspaces.js) for glob pattern matching, and supports "negates" patterns.
@@ -192,6 +278,20 @@ mod tests {
       file_system: vec![PathBuf::from("./foo"), PathBuf::from("./bar")],
       expected: vec![PathBuf::from("./foo"), PathBuf::from("./bar")],
     },
+    "ignore_node_modules" => &CollectTestCase {
+      input: (vec!["./packages/**"], true),
+      file_system: vec![
+        PathBuf::from("./packages/a/b/c"),
+        PathBuf::from("./packages/a/node_modules/d/e"),
+        PathBuf::from("./other/f"),
+      ],
+      expected: vec![
+        PathBuf::from("./packages/a"),
+        PathBuf::from("./packages/a/b"),
+        PathBuf::from("./packages/a/b/c"),
+        PathBuf::from("./packages/a/node_modules"),
+      ],
+    },
     11 => &CollectTestCase {
       input: (
         vec![
@@ -206,6 +306,24 @@ mod tests {
       expected: vec![],
     },
   }
+
+  struct ExpandBracesTestCase {
+    input: &'static str,
+    expected: Vec<&'static str>,
+  }
+
+  test_each!(
+    test_expand_braces,
+    |case: ExpandBracesTestCase| assert_eq!(expand_braces(case.input), case.expected),
+    "none" => ExpandBracesTestCase { input: "packages/*", expected: vec!["packages/*"], },
+    "single" => ExpandBracesTestCase { input: "!{a,b}/*", expected: vec!["!a/*", "!b/*"], },
+    "multiple" => ExpandBracesTestCase {
+      input: "{a,b}/{c,d}",
+      expected: vec!["a/c", "a/d", "b/c", "b/d"],
+    },
+    "nested" => ExpandBracesTestCase { input: "a{b,{c,d}}", expected: vec!["ab", "ac", "ad"], },
+    "no_alternatives" => ExpandBracesTestCase { input: "{a}/{", expected: vec!["{a}/{"], },
+  );
 
   struct ParseNegateTestCase {
     input: (&'static str, bool),

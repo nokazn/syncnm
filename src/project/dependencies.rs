@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
   lib::{is_valid_base_dir, Dependencies},
-  package_json::{to_package_json_path, PackageJson},
+  package_json::PackageJson,
   package_manager::PackageManagerKind,
 };
 
@@ -19,6 +19,10 @@ pub struct PackageDependencies {
   pub peer_dependencies: Dependencies,
   pub overrides: Dependencies,
   pub optional_dependencies: Dependencies,
+  #[serde(default, skip_serializing_if = "Dependencies::is_empty")]
+  pub resolutions: Dependencies,
+  #[serde(default, skip_serializing_if = "Dependencies::is_empty")]
+  pub pnpm: Dependencies,
 }
 
 impl PackageDependencies {
@@ -28,6 +32,8 @@ impl PackageDependencies {
       dev_dependencies: raw.devDependencies.unwrap_or_default(),
       peer_dependencies: raw.peerDependencies.unwrap_or_default(),
       optional_dependencies: raw.optionalDependencies.unwrap_or_default(),
+      resolutions: raw.resolutions.unwrap_or_default(),
+      pnpm: raw.pnpm.unwrap_or_default(),
       overrides: raw.overrides.unwrap_or_default(),
     }
   }
@@ -54,21 +60,6 @@ impl WorkspacePackage {
       kind,
       dependencies: PackageDependencies::new(original),
     })
-  }
-
-  pub fn validate_package_json_fields(self, base_dir: impl AsRef<Path>) -> Result<Self> {
-    let package_json_path = to_package_json_path(&base_dir);
-    match self.kind {
-      PackageManagerKind::Yarn
-        if self.original.name.is_none() || self.original.version.is_none() =>
-      {
-        Err(Error::InvalidPackageJsonFieldsForYarn(package_json_path).into())
-      }
-      PackageManagerKind::Bun if self.original.name.is_none() => {
-        Err(Error::InvalidPackageJsonFieldsForBun(package_json_path).into())
-      }
-      _ => Ok(self),
-    }
   }
 
   pub fn get_package_name(&self) -> (String, String) {
