@@ -4,7 +4,10 @@ use itertools::Itertools;
 use thiserror::Error;
 
 use crate::{
-  core::APP_NAME, project::PackageManager, shell::quote_path, utils::path::to_absolute_path,
+  core::APP_NAME,
+  project::PackageManager,
+  shell::quote_path,
+  utils::{hash::Hash, path::to_absolute_path},
 };
 
 #[derive(Debug, Error, PartialEq)]
@@ -78,7 +81,7 @@ pub enum Error {
     APP_NAME,
     quote_path(.0)
   )]
-  NotConfirmable(PathBuf),
+  NotConfirmable(PathBuf, Hash),
 
   #[error(
     "Error: {:?}",

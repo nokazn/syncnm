@@ -2142,6 +2142,21 @@ fn spec_11_invalid_answer() {
   assert_eq!(env.modules("project"), "foo@2.0.0");
 }
 
+test_in_shells!(spec_11_typed_before_question, |shell: &str| {
+  let env = Env::enabled();
+  env.remove(CONFIG);
+  let mut session = env.shell(shell, "project");
+  session.wait().assert_silent();
+  env.deps("project", B);
+  session.start("sleep 1");
+  thread::sleep(Duration::from_millis(300));
+  session.send("\r");
+  session.answer("n\r");
+  session.wait();
+  assert_eq!(env.installs(), 1);
+  assert_eq!(env.modules("project"), "foo@1.0.0");
+});
+
 /// The terminal is closed without answering, so it's asked in another one
 #[test]
 fn spec_11_terminal_is_closed() {

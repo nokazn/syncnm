@@ -695,6 +695,12 @@ fn test_confirm_without_terminal() {
   assert_eq!(env.calls(), 1);
   assert!(env.installed("a"));
 
+  // reported again for other dependencies
+  env.lock("c");
+  assert!(!auto().status.success());
+  assert!(is_silent(&auto()));
+  env.lock("b");
+
   env.syncnm("project", &["install", "--quiet", "--confirm", "false"]);
   auto();
   assert!(env.installed("b"));
@@ -705,6 +711,41 @@ fn test_confirm_without_terminal() {
   auto();
   assert!(env.installed("a"));
   assert_eq!(env.calls(), 2);
+}
+
+#[test]
+fn test_confirm_if_restoring_fails() {
+  let env = Env::new();
+  env.syncnm("project", &["install", "--confirm", "true"]);
+  env.lock("b");
+  env.syncnm("project", &["run"]);
+  assert_eq!(env.calls(), 2);
+
+  // the current node_modules can't be moved, because the destination is a file
+  let cached = fs::read_dir(env.path(".cache/syncnm"))
+    .unwrap()
+    .map(|entry| entry.unwrap().path())
+    .find(|path| path.is_dir())
+    .unwrap();
+  let metadata = fs::read_to_string(env.path(".cache/syncnm/metadata.json")).unwrap();
+  let current = metadata
+    .split_once("\"current_hash_key\":\"")
+    .and_then(|(_, rest)| rest.split_once('"'))
+    .unwrap()
+    .0;
+  fs::write(cached.join(current), "").unwrap();
+
+  env.lock("a");
+  let output = env
+    .command(env!("CARGO_BIN_EXE_syncnm"), "project")
+    .args(["run", "--auto"])
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(stderr.contains("no terminal"), "{stderr}");
+  assert_eq!(env.calls(), 2);
+  assert!(env.installed("b"));
 }
 
 #[test]

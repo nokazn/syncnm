@@ -159,7 +159,11 @@ pub fn run_auto(dir: impl AsRef<Path>) -> Result<Outcome> {
   };
   let cache = Cache::new(&base_dir, to_node_modules_dir(&base_dir), config.cache_dir)?;
   sync_with_confirmation(&base_dir, &cache, &config.settings).or_else(|error| {
-    let message = error.to_string();
+    let message = match error.downcast_ref() {
+      // the message is the same for other dependencies, which should be reported again
+      Some(Error::NotConfirmable(_, key)) => format!("{error} ({key})"),
+      _ => error.to_string(),
+    };
     if cache.state()?.last_error.as_ref() == Some(&message) {
       return Ok(Outcome::Skipped);
     }
@@ -179,7 +183,7 @@ fn sync_with_confirmation(
     SyncResult::Unconfirmed(key, package_manager) => (key, package_manager),
   };
   if !confirm::is_available() {
-    return Err(Error::NotConfirmable(base_dir.to_path_buf()).into());
+    return Err(Error::NotConfirmable(base_dir.to_path_buf(), key).into());
   }
   // the project isn't locked here, so that other processes don't have to wait for the answer
   let answer = confirm::confirm(&format!(
@@ -255,10 +259,8 @@ fn sync(
     && config
       .cache
       .is_enabled(|| !uses_shared_store(project_root.kind, base_dir));
-  if config.install.confirm
-    && mode == (Mode::Auto { confirmed: false })
-    && !(use_cache && cache.is_restorable(&key)?)
-  {
+  let needs_confirmation = config.install.confirm && mode == (Mode::Auto { confirmed: false });
+  if needs_confirmation && !(use_cache && cache.is_restorable(&key)?) {
     return Ok(SyncResult::Unconfirmed(key, package_manager));
   }
   // called after syncing, because what's going to be restored may be expired
@@ -299,6 +301,15 @@ fn sync(
   if restored {
     prune();
     return Ok(SyncResult::Done(Outcome::Restored));
+  }
+  // it was expected to be restored without installing, but that failed
+  if needs_confirmation {
+    if let Some(shelved) = &shelved {
+      if let Err(error) = cache.restore(shelved) {
+        log::error!("Failed to put node_modules back: {error}");
+      }
+    }
+    return Ok(SyncResult::Unconfirmed(key, package_manager));
   }
 
   eprintln!(

@@ -22,7 +22,8 @@ impl LineInput {
       line.c_iflag |= libc::ICRNL;
       line.c_oflag |= libc::OPOST | libc::ONLCR;
       line.c_lflag |= libc::ICANON | libc::ECHO | libc::ECHOE | libc::ISIG;
-      check(libc::tcsetattr(libc::STDIN_FILENO, libc::TCSADRAIN, &line))?;
+      // discard what was typed before the question, so that it isn't taken as the answer
+      check(libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &line))?;
 
       let mut default: libc::sigaction = std::mem::zeroed();
       default.sa_sigaction = libc::SIG_DFL;
