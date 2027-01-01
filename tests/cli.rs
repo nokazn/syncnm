@@ -716,18 +716,21 @@ fn test_confirm_without_terminal() {
 #[test]
 fn test_confirm_if_restoring_fails() {
   let env = Env::new();
-  env.syncnm("project", &["install", "--confirm", "true"]);
+  // the default one depends on the OS
+  let cache_dir = env.path("caches");
+  let options = ["--confirm", "true", "-c", cache_dir.to_str().unwrap()];
+  env.syncnm("project", &[&["install"], &options[..]].concat());
   env.lock("b");
   env.syncnm("project", &["run"]);
   assert_eq!(env.calls(), 2);
 
   // the current node_modules can't be moved, because the destination is a file
-  let cached = fs::read_dir(env.path(".cache/syncnm"))
+  let cached = fs::read_dir(&cache_dir)
     .unwrap()
     .map(|entry| entry.unwrap().path())
     .find(|path| path.is_dir())
     .unwrap();
-  let metadata = fs::read_to_string(env.path(".cache/syncnm/metadata.json")).unwrap();
+  let metadata = fs::read_to_string(cache_dir.join("metadata.json")).unwrap();
   let current = metadata
     .split_once("\"current_hash_key\":\"")
     .and_then(|(_, rest)| rest.split_once('"'))
