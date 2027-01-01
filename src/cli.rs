@@ -23,6 +23,7 @@ const HOOK_CMD: &str = "hook";
 const BASE_DIR_ARG: &str = "base_dir";
 const CACHE_DIR_ARG: &str = "cache_dir";
 const AUTO_ARG: &str = "auto";
+const QUIET_ARG: &str = "quiet";
 const SHELL_ARG: &str = "shell";
 
 fn path_buf_arg(id: &'static str) -> Arg {
@@ -52,7 +53,14 @@ pub fn run() -> ExitCode {
       Command::new(INSTALL_CMD)
         .about("Allow the shell hook to sync your local project, and sync it now")
         .arg(base_dir_arg.clone())
-        .arg(cache_dir_arg.clone()),
+        .arg(cache_dir_arg.clone())
+        .arg(
+          Arg::new(QUIET_ARG)
+            .long("quiet")
+            .short('q')
+            .action(ArgAction::SetTrue)
+            .help("Only allow the shell hook without syncing now, and print nothing if it's already allowed (for .envrc)"),
+        ),
     )
     .subcommand(
       Command::new(RUN_CMD)
@@ -115,12 +123,19 @@ fn to_cache_dir(args: &ArgMatches) -> Option<PathBuf> {
 }
 
 fn install(args: &ArgMatches) -> Result<()> {
-  let base_dir = core::enable(to_base_dir(args), to_cache_dir(args))?;
+  let quiet = args.get_flag(QUIET_ARG);
+  let (base_dir, changed) = core::enable(to_base_dir(args), to_cache_dir(args))?;
+  if quiet && !changed {
+    return Ok(());
+  }
   eprintln!("{APP_NAME}: enabled in {}", base_dir.display());
   if env::var_os(SHELL_ENV).is_none() {
     eprintln!(
       "{APP_NAME}: the shell hook is not loaded. Add `eval \"$({APP_NAME} {HOOK_CMD} zsh)\"` to ~/.zshrc (see `{APP_NAME} {HOOK_CMD} --help` for other shells)"
     );
+  }
+  if quiet {
+    return Ok(());
   }
   run_once(&base_dir, None)
 }

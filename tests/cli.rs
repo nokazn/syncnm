@@ -476,3 +476,27 @@ fn test_uninstall_without_cache_dir() {
   env.lock("b");
   assert!(is_silent(&env.auto()));
 }
+
+#[test]
+fn test_install_quietly() {
+  let env = Env::new();
+  let install = || env.syncnm("project", &["install", "--quiet"]);
+
+  // tell that it's enabled only for the first time, and leave syncing to the hook
+  let output = install();
+  assert!(output.status.success());
+  assert!(String::from_utf8_lossy(&output.stderr).contains("enabled in"));
+  assert!(is_silent(&install()));
+  assert_eq!(env.calls(), 0);
+  env.auto();
+  assert_eq!(env.calls(), 1);
+
+  // don't break .envrc even if dependencies can't be resolved for now
+  env.lock("b");
+  fs::write(env.path("project/package.json"), "{").unwrap();
+  let output = install();
+  assert!(output.status.success() && is_silent(&output));
+
+  env.syncnm("project", &["uninstall"]);
+  assert!(!install().status.success());
+}

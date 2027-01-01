@@ -45,14 +45,30 @@ syncnm install
 
 Installing dependencies runs lifecycle scripts of the project, so the hook does nothing in projects where you haven't run `syncnm install`. Once enabled, scripts pulled later also run without confirmation. Enable only projects you trust.
 
+### With direnv
+
+Projects are enabled by path, so each clone and worktree needs `syncnm install`. To do it automatically, add this to `.envrc`.
+
+```sh
+# .envrc
+use flake # if any. Put tools such as Node.js before syncnm
+
+if has syncnm; then
+  syncnm install --quiet
+fi
+```
+
+`--quiet` only enables the project, and prints nothing if it's already enabled. Dependencies are synced by the hook, so it's still required in your shell configuration. Note that `direnv allow` then also allows the hook to run lifecycle scripts, and that the project is enabled again after `syncnm uninstall` unless you remove this from `.envrc`.
+
 ## Commands
 
-| Command                       | Description                                            |
-| ----------------------------- | ------------------------------------------------------ |
-| `syncnm install [dir]`        | Enable the hook in the project, and sync it now        |
-| `syncnm uninstall [dir]`      | Disable the hook in the project, and remove its caches |
-| `syncnm run [dir]`            | Sync once, regardless of the hook                      |
-| `syncnm hook <bash/zsh/fish>` | Print the hook for the shell                           |
+| Command                        | Description                                            |
+| ------------------------------ | ------------------------------------------------------ |
+| `syncnm install [dir]`         | Enable the hook in the project, and sync it now        |
+| `syncnm install --quiet [dir]` | Only enable the hook, silently if already enabled      |
+| `syncnm uninstall [dir]`       | Disable the hook in the project, and remove its caches |
+| `syncnm run [dir]`             | Sync once, regardless of the hook                      |
+| `syncnm hook <bash/zsh/fish>`  | Print the hook for the shell                           |
 
 ## How it works
 

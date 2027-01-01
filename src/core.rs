@@ -31,27 +31,26 @@ pub enum Outcome {
   Busy,
 }
 
-/// Enable the shell hook in the project
-pub fn enable(base_dir: impl AsRef<Path>, cache_dir: Option<PathBuf>) -> Result<PathBuf> {
+/// Enable the shell hook in the project, and return whether the registration was changed
+pub fn enable(base_dir: impl AsRef<Path>, cache_dir: Option<PathBuf>) -> Result<(PathBuf, bool)> {
   let base_dir = normalize_dir(base_dir)?;
-  // make sure it's a valid project
-  resolve_project(&base_dir)?;
   let cache_dir = cache_dir
     .map(crate::utils::path::to_absolute_path)
     .transpose()?;
   let registry = Registry::new()?;
   let previous = registry.find_exact(&base_dir)?;
-  let config = match (cache_dir, previous) {
-    (None, Some(previous)) => previous,
-    (cache_dir, previous) => {
-      if let Some(previous) = previous.filter(|previous| previous.cache_dir != cache_dir) {
-        clear_cache(&base_dir, previous);
-      }
-      ProjectConfig { cache_dir }
+  if let Some(previous) = &previous {
+    if cache_dir.is_none() || previous.cache_dir == cache_dir {
+      return Ok((base_dir, false));
     }
-  };
-  registry.add(base_dir.clone(), config)?;
-  Ok(base_dir)
+  }
+  // make sure it's a valid project
+  resolve_project(&base_dir)?;
+  if let Some(previous) = previous {
+    clear_cache(&base_dir, previous);
+  }
+  registry.add(base_dir.clone(), ProjectConfig { cache_dir })?;
+  Ok((base_dir, true))
 }
 
 /// Disable the shell hook in the project, and remove its caches.
