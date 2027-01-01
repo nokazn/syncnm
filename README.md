@@ -45,6 +45,8 @@ syncnm install
 
 Installing dependencies runs lifecycle scripts of the project, so the hook does nothing in projects where you haven't run `syncnm install`. Once enabled, scripts pulled later also run without confirmation. Enable only projects you trust.
 
+`syncnm uninstall` also works in subdirectories. It disables the nearest enabled project, which is the one the hook syncs there.
+
 ### With direnv
 
 Projects are enabled by path, so each clone and worktree needs `syncnm install`. To do it automatically, add this to `.envrc`.
