@@ -121,22 +121,29 @@ impl Cache {
   /// Do nothing if it was changed after the last sync (e.g. by `npm install foo`),
   /// because it no longer corresponds to the key.
   pub fn shelve(&self) -> Result<Option<Hash>> {
-    let state = self.state()?;
-    let key = match state.current_hash_key {
+    let key = match self.find_shelvable()? {
       Some(key) => key,
       None => return Ok(None),
     };
-    if state.fingerprint.is_none()
-      || self.target_dir.is_symlink()
-      || generate_fingerprint(&self.target_dir) != state.fingerprint
-    {
-      return Ok(None);
-    }
     self.update(|state| {
       state.caches.insert(key.clone(), CacheMeta::now());
     })?;
     fs::rename(&self.target_dir, self.to_cache_path(&key))?;
     Ok(Some(key))
+  }
+
+  fn find_shelvable(&self) -> Result<Option<Hash>> {
+    let state = self.state()?;
+    let is_shelvable = state.fingerprint.is_some()
+      && !self.target_dir.is_symlink()
+      && generate_fingerprint(&self.target_dir) == state.fingerprint;
+    Ok(state.current_hash_key.filter(|_| is_shelvable))
+  }
+
+  /// Whether `restore` is expected to succeed after `shelve`
+  pub fn is_restorable(&self, key: &Hash) -> Result<bool> {
+    let exists = self.target_dir.exists() || self.target_dir.is_symlink();
+    Ok(self.to_cache_path(key).is_dir() && (!exists || self.find_shelvable()?.is_some()))
   }
 
   /// Move node_modules back from the cache directory, and return whether it's done.
@@ -190,12 +197,16 @@ impl Cache {
   }
 
   /// Remove caches of the project except for the latest `max_generations`,
-  /// and those of all projects which haven't been used for `max_age`
-  pub fn prune(&self, max_generations: usize, max_age: Duration) -> Result<()> {
+  /// and those of all projects which haven't been used for the time returned from `to_max_age`
+  pub fn prune(
+    &self,
+    max_generations: usize,
+    to_max_age: impl Fn(&Path) -> Duration,
+  ) -> Result<()> {
     // a failure in a project shouldn't prevent the others from being pruned
-    let mut result = self.remove_old_caches(max_generations, max_age);
-    for other in self.find_others_with_old_caches(max_age)? {
-      result = result.and(other.try_remove_expired_caches(max_age));
+    let mut result = self.remove_old_caches(max_generations, to_max_age(&self.base_dir));
+    for other in self.find_others_with_old_caches(&to_max_age)? {
+      result = result.and(other.try_remove_expired_caches(to_max_age(&other.base_dir)));
     }
     result
   }
@@ -208,12 +219,16 @@ impl Cache {
     }
   }
 
-  fn find_others_with_old_caches(&self, max_age: Duration) -> Result<Vec<Self>> {
+  fn find_others_with_old_caches(
+    &self,
+    to_max_age: impl Fn(&Path) -> Duration,
+  ) -> Result<Vec<Self>> {
     Metadata::new(&self.cache_dir)?
       .contents
       .into_iter()
       .map(|(base_dir, state)| (PathBuf::from(base_dir), state))
       .filter(|(base_dir, state)| {
+        let max_age = to_max_age(base_dir);
         *base_dir != self.base_dir
           && state.caches.iter().any(|(key, meta)| {
             state.current_hash_key.as_ref() != Some(key) && meta.is_older_than(max_age)
@@ -255,6 +270,11 @@ impl Cache {
       new_state.caches.retain(|key, _| is_kept(key));
       new_state.aliases.retain(|_, installed| is_kept(installed));
     })
+  }
+
+  /// Don't install the dependencies of `key` automatically
+  pub fn decline(&self, key: &Hash) -> Result<()> {
+    self.update(|state| state.failed_hash_key = Some(key.clone()))
   }
 
   pub fn set_last_error(&self, message: String) -> Result<()> {
@@ -380,6 +400,11 @@ mod tests {
     assert!(p.is_current("a"));
     assert!(p.node_modules.join("a").is_dir());
     assert!(!p.node_modules.join("b").exists());
+
+    assert!(p.cache.is_restorable(&key("b")).unwrap());
+    assert!(!p.cache.is_restorable(&key("c")).unwrap());
+    fs::create_dir_all(p.node_modules.join("foo")).unwrap();
+    assert!(!p.cache.is_restorable(&key("b")).unwrap());
   }
 
   #[test]
@@ -455,12 +480,12 @@ mod tests {
       }
     }
     // the one in use isn't counted
-    p.cache.prune(3, DAY * 30).unwrap();
+    p.cache.prune(3, |_| DAY * 30).unwrap();
     assert_eq!(p.caches(), ["a", "b", "c"]);
-    p.cache.prune(2, DAY * 30).unwrap();
+    p.cache.prune(2, |_| DAY * 30).unwrap();
     assert_eq!(p.caches(), ["b", "c"]);
     assert_eq!(p.cache.state().unwrap().caches.len(), 3);
-    p.cache.prune(0, DAY * 30).unwrap();
+    p.cache.prune(0, |_| DAY * 30).unwrap();
     assert!(p.caches().is_empty());
     assert!(p.is_current("d"));
   }
@@ -473,7 +498,7 @@ mod tests {
     // changed by hand, so "b" isn't moved to the cache
     fs::create_dir_all(p.node_modules.join("foo")).unwrap();
     p.switch("c");
-    p.cache.prune(1, DAY * 30).unwrap();
+    p.cache.prune(1, |_| DAY * 30).unwrap();
     assert_eq!(p.caches(), ["a"]);
   }
 
@@ -484,15 +509,15 @@ mod tests {
     // the age is counted from when it was last used, not from when it was installed
     p.set_age("a", DAY * 31);
     p.switch("b");
-    p.cache.prune(5, DAY * 30).unwrap();
+    p.cache.prune(5, |_| DAY * 30).unwrap();
     assert_eq!(p.caches(), ["a"]);
 
     p.set_age("a", DAY * 29);
     p.set_age("b", DAY * 31);
-    p.cache.prune(5, DAY * 30).unwrap();
+    p.cache.prune(5, |_| DAY * 30).unwrap();
     assert_eq!(p.caches(), ["a"]);
     p.set_age("a", DAY * 31);
-    p.cache.prune(5, DAY * 30).unwrap();
+    p.cache.prune(5, |_| DAY * 30).unwrap();
     assert!(p.caches().is_empty());
     assert!(p.is_current("b"));
   }
@@ -515,8 +540,14 @@ mod tests {
     }
     other.set_age("a", DAY * 31);
     p.install("a");
+    // the limit for the other project is used
+    let other_dir = other.cache.base_dir.clone();
+    p.cache
+      .prune(0, |dir| DAY * if dir == other_dir { 60 } else { 30 })
+      .unwrap();
+    assert_eq!(other.caches(), ["a", "b"]);
     // the limit of generations isn't applied to others
-    p.cache.prune(0, DAY * 30).unwrap();
+    p.cache.prune(0, |_| DAY * 30).unwrap();
     assert_eq!(other.caches(), ["b"]);
     assert!(other.is_current("c"));
   }
@@ -531,7 +562,7 @@ mod tests {
 
     fs::rename(&p.node_modules, p.node_modules.with_file_name("moved")).unwrap();
     assert!(!p.cache.restore(&key("a")).unwrap());
-    p.cache.prune(5, DAY * 30).unwrap();
+    p.cache.prune(5, |_| DAY * 30).unwrap();
     assert!(p.caches().is_empty());
 
     // what's left doesn't prevent a new cache of the same key from being removed
@@ -578,7 +609,7 @@ mod tests {
       .update(|state| state.caches.insert(key("a"), old))
       .unwrap();
 
-    assert!(p.cache.prune(5, DAY * 30).is_err());
+    assert!(p.cache.prune(5, |_| DAY * 30).is_err());
     assert!(!other.to_cache_path(&key("a")).exists());
   }
 

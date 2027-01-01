@@ -5,18 +5,54 @@ use std::{
 };
 
 use anyhow::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{core::APP_NAME, errors::Error, utils::fs};
 
 const FILE_NAME: &str = "config.toml";
 const SECS_PER_DAY: u64 = 24 * 60 * 60;
 
-/// Settings of the user, shared by all projects
+/// Settings of the user, which are the defaults for all projects
 #[derive(Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
   pub cache: CacheConfig,
+  pub install: InstallConfig,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstallConfig {
+  /// Whether the shell hook asks before installing
+  pub confirm: bool,
+}
+
+impl Default for InstallConfig {
+  fn default() -> Self {
+    Self { confirm: true }
+  }
+}
+
+/// Settings of a project, which take precedence over those of the user
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct ProjectSettings {
+  pub cache: Option<bool>,
+  pub max_generations: Option<usize>,
+  pub max_age_days: Option<u64>,
+  pub confirm: Option<bool>,
+}
+
+impl ProjectSettings {
+  /// Use settings of `previous` unless specified
+  pub fn or(self, previous: Self) -> Self {
+    Self {
+      cache: self.cache.or(previous.cache),
+      max_generations: self.max_generations.or(previous.max_generations),
+      max_age_days: self.max_age_days.or(previous.max_age_days),
+      confirm: self.confirm.or(previous.confirm),
+    }
+  }
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -56,6 +92,21 @@ impl Config {
     match to_config_path() {
       Some(file_path) if file_path.exists() => Self::read(&file_path),
       _ => Ok(Self::default()),
+    }
+  }
+
+  pub fn with(&self, project: &ProjectSettings) -> Self {
+    Self {
+      cache: CacheConfig {
+        enabled: project.cache.or(self.cache.enabled),
+        max_generations: project
+          .max_generations
+          .unwrap_or(self.cache.max_generations),
+        max_age_days: project.max_age_days.unwrap_or(self.cache.max_age_days),
+      },
+      install: InstallConfig {
+        confirm: project.confirm.unwrap_or(self.install.confirm),
+      },
     }
   }
 
@@ -121,6 +172,34 @@ mod tests {
         Some(Error::Parse(..))
       ));
     }
+  }
+
+  #[test]
+  fn test_with_project_settings() {
+    let config =
+      read("[cache]\nenabled = false\nmax_age_days = 7\n[install]\nconfirm = false").unwrap();
+    assert_eq!(config.with(&ProjectSettings::default()), config);
+    let settings = ProjectSettings {
+      max_generations: Some(1),
+      confirm: Some(true),
+      ..ProjectSettings::default()
+    }
+    .or(ProjectSettings {
+      cache: Some(true),
+      max_generations: Some(2),
+      ..ProjectSettings::default()
+    });
+    assert_eq!(
+      config.with(&settings),
+      Config {
+        cache: CacheConfig {
+          enabled: Some(true),
+          max_generations: 1,
+          max_age_days: 7,
+        },
+        install: InstallConfig { confirm: true },
+      }
+    );
   }
 
   #[test]

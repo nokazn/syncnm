@@ -833,6 +833,7 @@ dependencies = [
  "fs2",
  "glob",
  "itertools",
+ "libc",
  "log",
  "paste",
  "path-clean",

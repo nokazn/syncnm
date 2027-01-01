@@ -26,6 +26,9 @@ strum_macros = "0.28.0"
 thiserror = "2.0.24"
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
+
 [dev-dependencies]
 paste = "1.0.15"
 regex = "1.13.2"

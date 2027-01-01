@@ -37,7 +37,7 @@ impl CacheMeta {
 pub struct MetadataContents {
   /// The key of dependencies which are installed in node_modules now
   pub current_hash_key: Option<Hash>,
-  /// The key of dependencies whose installation failed (or is not completed yet)
+  /// The key of dependencies whose installation failed, was declined, or is not completed yet
   #[serde(default)]
   pub failed_hash_key: Option<Hash>,
   /// The last error reported by the shell hook

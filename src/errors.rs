@@ -3,7 +3,9 @@ use std::{fmt::Debug, path::PathBuf};
 use itertools::Itertools;
 use thiserror::Error;
 
-use crate::{project::PackageManager, utils::path::to_absolute_path};
+use crate::{
+  core::APP_NAME, project::PackageManager, shell::quote_path, utils::path::to_absolute_path,
+};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum Error {
@@ -70,6 +72,13 @@ pub enum Error {
     .2
   )]
   FailedToInstallDependencies(PackageManager, PathBuf, String),
+
+  #[error(
+    "Dependencies have changed, but there's no terminal to confirm the installation. Run `{} run {}` to install",
+    APP_NAME,
+    quote_path(.0)
+  )]
+  NotConfirmable(PathBuf),
 
   #[error(
     "Error: {:?}",

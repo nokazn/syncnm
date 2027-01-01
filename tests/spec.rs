@@ -154,6 +154,8 @@ const A: Deps = &[("foo", "1.0.0")];
 const B: Deps = &[("foo", "2.0.0")];
 const C: Deps = &[("foo", "3.0.0")];
 
+const CONFIG: &str = ".config/syncnm/config.toml";
+
 struct Env {
   temp_dir: TempDir,
 }
@@ -170,6 +172,8 @@ impl Env {
       fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
     symlink(env!("CARGO_BIN_EXE_syncnm"), env.path("bin/syncnm")).unwrap();
+    // what's confirmed is tested separately
+    env.write(CONFIG, "[install]\nconfirm = false\n");
     env
   }
 
@@ -449,6 +453,8 @@ struct Shell {
   output: Arc<Mutex<Vec<u8>>>,
   /// How much of the output has been consumed
   position: usize,
+  /// The end of the last question which was answered
+  answered: usize,
   prompt: Regex,
   escape: Regex,
 }
@@ -491,6 +497,7 @@ impl Shell {
       master,
       output,
       position: 0,
+      answered: 0,
       prompt: Regex::new(r"(?s)@@BEGIN@@(.*?)@@P:(\d+)@@").unwrap(),
       escape: Regex::new(
         r"(?x) \x1b\][^\x07\x1b]*(\x07|\x1b\\) | \x1bP[^\x1b]*\x1b\\ | \x1b\[[0-?]*[\ -/]*[@-~]
@@ -502,6 +509,26 @@ impl Shell {
 
   fn send(&mut self, text: &str) {
     self.master.write_all(text.as_bytes()).unwrap();
+  }
+
+  /// Wait for the question of syncnm, and answer it
+  #[track_caller]
+  fn answer(&mut self, answer: &str) {
+    let start = Instant::now();
+    loop {
+      let output = {
+        let output = self.output.lock().unwrap();
+        String::from_utf8_lossy(&output[self.position.max(self.answered)..]).into_owned()
+      };
+      if output.contains("[Y/n] ") {
+        break;
+      }
+      assert!(start.elapsed() < TIMEOUT, "not asked: {output:?}");
+      thread::sleep(Duration::from_millis(5));
+    }
+    // `wait` needs the output before the question
+    self.answered = self.output.lock().unwrap().len();
+    self.send(answer);
   }
 
   /// Wait for the prompt after the command
@@ -2025,4 +2052,127 @@ fn spec_10_uninstall_one_of_projects() {
   session.run("cd ../other");
   assert_eq!(env.installs(), 3);
   env.assert_last_call("npm", "other");
+}
+
+// ---- 11. The user is asked before installing by default
+
+test_in_shells!(spec_11_confirm, |shell: &str| {
+  let env = Env::enabled();
+  env.remove(CONFIG);
+  let mut session = env.shell(shell, "project");
+  session.wait().assert_silent();
+
+  // yes
+  env.deps("project", B);
+  session.start("true");
+  session.answer("y\r");
+  session.wait();
+  assert_eq!(env.installs(), 2);
+  assert_eq!(env.modules("project"), "foo@2.0.0");
+  session.enter().assert_silent();
+
+  // yes by default
+  env.deps("project", C);
+  session.start("true");
+  session.answer("\r");
+  session.wait();
+  assert_eq!(env.installs(), 3);
+  assert_eq!(env.modules("project"), "foo@3.0.0");
+
+  // going back doesn't install anything
+  env.deps("project", A);
+  session.enter();
+  assert_eq!(env.installs(), 3);
+  assert_eq!(env.modules("project"), "foo@1.0.0");
+});
+
+fn assert_declined(shell: &str, answer: &str) {
+  let env = Env::enabled();
+  env.remove(CONFIG);
+  let mut session = env.shell(shell, "project");
+  session.wait().assert_silent();
+  env.deps("project", B);
+  session.start("true");
+  session.answer(answer);
+  let step = session.wait();
+  assert!(step.text.contains("syncnm run"), "{step:?}");
+  assert_eq!(env.modules("project"), "foo@1.0.0");
+  // not asked again
+  session.enter().assert_silent();
+  session.enter().assert_silent();
+  assert_eq!(env.installs(), 1);
+
+  // going back to what's installed
+  env.deps("project", A);
+  session.enter().assert_silent();
+  // asked again after dependencies change
+  env.deps("project", B);
+  session.start("true");
+  session.answer("n\r");
+  session.wait();
+  session.run("syncnm run");
+  assert_eq!(env.installs(), 2);
+  assert_eq!(env.modules("project"), "foo@2.0.0");
+  session.enter().assert_silent();
+}
+
+test_in_shells!(spec_11_declined, |shell: &str| {
+  assert_declined(shell, "n\r")
+});
+
+test_in_shells!(spec_11_declined_by_ctrl_c, |shell: &str| {
+  assert_declined(shell, "\x03")
+});
+
+test_in_shells!(spec_11_declined_by_ctrl_d, |shell: &str| {
+  assert_declined(shell, "\x04")
+});
+
+#[test]
+fn spec_11_invalid_answer() {
+  let env = Env::enabled();
+  env.remove(CONFIG);
+  let mut session = env.shell("bash", "project");
+  session.wait().assert_silent();
+  env.deps("project", B);
+  session.start("true");
+  session.answer("ls\r");
+  session.answer("y\r");
+  session.wait();
+  assert_eq!(env.modules("project"), "foo@2.0.0");
+}
+
+/// The terminal is closed without answering, so it's asked in another one
+#[test]
+fn spec_11_terminal_is_closed() {
+  let env = Env::enabled();
+  env.remove(CONFIG);
+  let mut first = env.shell("bash", "project");
+  first.wait().assert_silent();
+  env.deps("project", B);
+  first.start("true");
+  first.answer("");
+  // other terminals don't wait for the answer
+  let mut second = env.shell("bash", "project");
+  second.answer("");
+  drop(first);
+  drop(second);
+  thread::sleep(Duration::from_millis(300));
+  let mut third = env.shell("bash", "project");
+  third.answer("y\r");
+  third.wait();
+  assert_eq!(env.installs(), 2);
+  assert_eq!(env.modules("project"), "foo@2.0.0");
+}
+
+#[test]
+fn spec_11_setting_of_project() {
+  let env = Env::enabled();
+  env.remove(CONFIG);
+  env.syncnm("project", &["install", "--confirm", "false"]);
+  let mut session = env.shell("bash", "project");
+  session.wait().assert_silent();
+  env.deps("project", B);
+  session.enter();
+  assert_eq!(env.modules("project"), "foo@2.0.0");
 }

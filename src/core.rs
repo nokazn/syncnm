@@ -8,7 +8,8 @@ use anyhow::Result;
 
 use crate::{
   cache::Cache,
-  config::Config,
+  config::{Config, ProjectSettings},
+  confirm::{self, Answer},
   errors::Error,
   project::{uses_shared_store, Lockfile, PackageManager, ProjectRoot},
   registry::{ProjectConfig, Registry},
@@ -20,38 +21,66 @@ use crate::{
 
 pub const APP_NAME: &str = "syncnm";
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Outcome {
   UpToDate,
   /// node_modules was moved back from the cache
   Restored,
   Installed,
-  /// Skipped because the installation of the same dependencies already failed
+  /// Skipped because the installation of the same dependencies already failed or was declined
   Skipped,
+  /// The user answered not to install in the directory
+  Declined(PathBuf),
   /// Skipped because another process is syncing the project
   Busy,
 }
 
-/// Enable the shell hook in the project, and return whether the registration was changed
-pub fn enable(base_dir: impl AsRef<Path>, cache_dir: Option<PathBuf>) -> Result<(PathBuf, bool)> {
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Registration {
+  Added,
+  Updated,
+  Unchanged,
+}
+
+/// Enable the shell hook in the project. What's not specified in `config` is left as is.
+pub fn enable(
+  base_dir: impl AsRef<Path>,
+  config: ProjectConfig,
+) -> Result<(PathBuf, Registration)> {
   let base_dir = normalize_dir(base_dir)?;
-  let cache_dir = cache_dir
+  let cache_dir = config
+    .cache_dir
     .map(crate::utils::path::to_absolute_path)
     .transpose()?;
   let registry = Registry::new()?;
-  let previous = registry.find_exact(&base_dir)?;
-  if let Some(previous) = &previous {
-    if cache_dir.is_none() || previous.cache_dir == cache_dir {
-      return Ok((base_dir, false));
+  let previous = match registry.find_exact(&base_dir)? {
+    Some(previous) => previous,
+    None => {
+      // make sure it's a valid project
+      resolve_project(&base_dir)?;
+      let settings = config.settings;
+      registry.add(
+        base_dir.clone(),
+        ProjectConfig {
+          cache_dir,
+          settings,
+        },
+      )?;
+      return Ok((base_dir, Registration::Added));
     }
+  };
+  let config = ProjectConfig {
+    cache_dir: cache_dir.or(previous.cache_dir.clone()),
+    settings: config.settings.or(previous.settings.clone()),
+  };
+  if config == previous {
+    return Ok((base_dir, Registration::Unchanged));
   }
-  // make sure it's a valid project
-  resolve_project(&base_dir)?;
-  if let Some(previous) = previous {
+  if config.cache_dir != previous.cache_dir {
     clear_cache(&base_dir, previous);
   }
-  registry.add(base_dir.clone(), ProjectConfig { cache_dir })?;
-  Ok((base_dir, true))
+  registry.add(base_dir.clone(), config)?;
+  Ok((base_dir, Registration::Updated))
 }
 
 /// Disable the shell hook in the enabled project which contains `dir`, and remove its caches.
@@ -84,17 +113,35 @@ fn clear_cache(base_dir: &Path, config: ProjectConfig) {
   }
 }
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Mode {
+  Manual,
+  /// By the shell hook
+  Auto {
+    confirmed: bool,
+  },
+}
+
+#[derive(Debug)]
+enum SyncResult {
+  Done(Outcome),
+  /// The user has to confirm the installation for the key
+  Unconfirmed(Hash, PackageManager),
+}
+
 /// Sync node_modules of the project
 pub fn run(base_dir: impl AsRef<Path>, cache_dir: Option<PathBuf>) -> Result<Outcome> {
   let base_dir = normalize_dir(base_dir)?;
-  let cache_dir = match cache_dir {
-    Some(cache_dir) => Some(cache_dir),
-    None => Registry::new()?
-      .find_exact(&base_dir)?
-      .and_then(|config| config.cache_dir),
-  };
-  let cache = Cache::new(&base_dir, to_node_modules_dir(&base_dir), cache_dir)?;
-  sync(&base_dir, &cache, false)
+  let config = Registry::new()?.find_exact(&base_dir)?.unwrap_or_default();
+  let cache = Cache::new(
+    &base_dir,
+    to_node_modules_dir(&base_dir),
+    cache_dir.or(config.cache_dir),
+  )?;
+  match sync(&base_dir, &cache, &config.settings, Mode::Manual)? {
+    SyncResult::Done(outcome) => Ok(outcome),
+    SyncResult::Unconfirmed(..) => unreachable!(),
+  }
 }
 
 /// Sync node_modules of the enabled project which contains `dir`.
@@ -111,7 +158,7 @@ pub fn run_auto(dir: impl AsRef<Path>) -> Result<Outcome> {
     None => return Ok(Outcome::UpToDate),
   };
   let cache = Cache::new(&base_dir, to_node_modules_dir(&base_dir), config.cache_dir)?;
-  sync(&base_dir, &cache, true).or_else(|error| {
+  sync_with_confirmation(&base_dir, &cache, &config.settings).or_else(|error| {
     let message = error.to_string();
     if cache.state()?.last_error.as_ref() == Some(&message) {
       return Ok(Outcome::Skipped);
@@ -121,7 +168,46 @@ pub fn run_auto(dir: impl AsRef<Path>) -> Result<Outcome> {
   })
 }
 
-fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
+fn sync_with_confirmation(
+  base_dir: &Path,
+  cache: &Cache,
+  settings: &ProjectSettings,
+) -> Result<Outcome> {
+  let run = |confirmed| sync(base_dir, cache, settings, Mode::Auto { confirmed });
+  let (key, package_manager) = match run(false)? {
+    SyncResult::Done(outcome) => return Ok(outcome),
+    SyncResult::Unconfirmed(key, package_manager) => (key, package_manager),
+  };
+  if !confirm::is_available() {
+    return Err(Error::NotConfirmable(base_dir.to_path_buf()).into());
+  }
+  // the project isn't locked here, so that other processes don't have to wait for the answer
+  let answer = confirm::confirm(&format!(
+    "{APP_NAME}: dependencies have changed. Run `{} {}` in {}?",
+    package_manager.executable_name,
+    package_manager.install_sub_command,
+    base_dir.display()
+  ))?;
+  match answer {
+    // dependencies may have changed again or may have been synced by another process
+    Answer::Yes => match run(true)? {
+      SyncResult::Done(outcome) => Ok(outcome),
+      SyncResult::Unconfirmed(..) => unreachable!(),
+    },
+    Answer::No => {
+      cache.decline(&key)?;
+      Ok(Outcome::Declined(base_dir.to_path_buf()))
+    }
+    Answer::Closed => Ok(Outcome::Skipped),
+  }
+}
+
+fn sync(
+  base_dir: &Path,
+  cache: &Cache,
+  settings: &ProjectSettings,
+  mode: Mode,
+) -> Result<SyncResult> {
   let (project_root, lockfile) = resolve_project(base_dir)?;
   let key = cache.resolve_alias(generate_cache_key(
     base_dir,
@@ -136,7 +222,9 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
         cache.clear_errors()?;
       }
       Ok(Some(Outcome::UpToDate))
-    } else if auto && state.failed_hash_key.as_ref() == Some(&key) {
+    } else if mode == (Mode::Auto { confirmed: false })
+      && state.failed_hash_key.as_ref() == Some(&key)
+    {
       Ok(Some(Outcome::Skipped))
     } else {
       Ok(None)
@@ -144,35 +232,53 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
   };
 
   if let Some(outcome) = skip()? {
-    return Ok(outcome);
+    return Ok(SyncResult::Done(outcome));
   }
-  let _lock = if auto {
+  let _lock = if mode == Mode::Manual {
+    cache.lock()?
+  } else {
     match cache.try_lock()? {
       Some(lock) => lock,
-      None => return Ok(Outcome::Busy),
+      None => return Ok(SyncResult::Done(Outcome::Busy)),
     }
-  } else {
-    cache.lock()?
   };
   // another process may have synced before the lock is acquired
   if let Some(outcome) = skip()? {
-    return Ok(outcome);
+    return Ok(SyncResult::Done(outcome));
   }
 
-  let config = Config::load()?.cache;
+  let user_config = Config::load()?;
+  let config = user_config.with(settings);
+  let package_manager: PackageManager = project_root.kind.into();
   // node_modules in each workspace isn't cached, so just let the package manager update them
   let use_cache = !project_root.has_workspaces()
-    && config.is_enabled(|| !uses_shared_store(project_root.kind, base_dir));
+    && config
+      .cache
+      .is_enabled(|| !uses_shared_store(project_root.kind, base_dir));
+  if config.install.confirm
+    && mode == (Mode::Auto { confirmed: false })
+    && !(use_cache && cache.is_restorable(&key)?)
+  {
+    return Ok(SyncResult::Unconfirmed(key, package_manager));
+  }
   // called after syncing, because what's going to be restored may be expired
   let prune = || {
     // Caches are kept unless disabled by the settings, because this may be just a temporary state
     // such as a branch with workspaces or another package manager
-    let max_generations = if config.is_enabled(|| true) {
-      config.max_generations
+    let max_generations = if config.cache.is_enabled(|| true) {
+      config.cache.max_generations
     } else {
       0
     };
-    if let Err(error) = cache.prune(max_generations, config.max_age()) {
+    let result = Registry::new()
+      .and_then(|registry| registry.read())
+      .and_then(|projects| {
+        cache.prune(max_generations, |dir| match projects.get(dir) {
+          Some(project) => user_config.with(&project.settings).cache.max_age(),
+          None => user_config.cache.max_age(),
+        })
+      });
+    if let Err(error) = result {
       log::warn!("Failed to remove old caches: {error}");
     }
   };
@@ -192,10 +298,9 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
     });
   if restored {
     prune();
-    return Ok(Outcome::Restored);
+    return Ok(SyncResult::Done(Outcome::Restored));
   }
 
-  let package_manager: PackageManager = project_root.kind.into();
   eprintln!(
     "{APP_NAME}: running `{} {}` in {}",
     package_manager.executable_name,
@@ -225,7 +330,7 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
         cache.add_alias(key_before, key)?;
       }
       prune();
-      Ok(Outcome::Installed)
+      Ok(SyncResult::Done(Outcome::Installed))
     }
     Err(error) => {
       if let Err(error) = cache.abort_install(&key, shelved.as_ref()) {

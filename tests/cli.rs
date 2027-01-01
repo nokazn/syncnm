@@ -8,7 +8,7 @@ use std::{
     process::CommandExt,
   },
   path::PathBuf,
-  process::{Command, Output},
+  process::{Command, Output, Stdio},
   thread,
   time::Duration,
 };
@@ -47,6 +47,7 @@ impl Env {
     fs::set_permissions(env.path("bin/npm"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(env.path("project/package.json"), "{}").unwrap();
     env.lock("a");
+    env.config("");
     env
   }
 
@@ -58,7 +59,9 @@ impl Env {
     fs::write(self.path("project/package-lock.json"), name).unwrap();
   }
 
+  /// There's no terminal to confirm the installation in these tests
   fn config(&self, contents: &str) {
+    let contents = format!("[install]\nconfirm = false\n{contents}");
     fs::create_dir_all(self.path(".config/syncnm")).unwrap();
     fs::write(self.path(".config/syncnm/config.toml"), contents).unwrap();
   }
@@ -632,6 +635,76 @@ fn test_uninstall_without_cache_dir() {
   assert!(env.syncnm("project", &["uninstall"]).status.success());
   env.lock("b");
   assert!(is_silent(&env.auto()));
+}
+
+#[test]
+fn test_settings_of_project() {
+  let env = Env::new();
+  let install = |args: &[&str]| {
+    let output = env.syncnm("project", &[&["install", "--quiet"], args].concat());
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stderr).into_owned()
+  };
+  let dir = env.path("caches");
+  let options = ["--max-generations", "1", "-c", dir.to_str().unwrap()];
+  assert!(install(&options).contains("enabled in"));
+  assert_eq!(install(&["--max-generations", "1"]), "");
+  // the others are left as they are
+  assert!(install(&["--max-age-days", "7"]).contains("updated settings in"));
+  assert_eq!(
+    install(&["--max-generations", "1", "--max-age-days", "7"]),
+    ""
+  );
+  assert_eq!(install(&[]), "");
+
+  let caches = || {
+    let project = fs::read_dir(&dir)
+      .unwrap()
+      .map(|entry| entry.unwrap().path())
+      .find(|path| path.is_dir());
+    project.map_or(0, |dir| fs::read_dir(dir).unwrap().count())
+  };
+  for name in ["a", "b", "c", "d"] {
+    env.lock(name);
+    env.auto();
+  }
+  assert_eq!(caches(), 1);
+  install(&["--cache", "false"]);
+  env.lock("e");
+  env.auto();
+  assert_eq!(caches(), 0);
+}
+
+#[test]
+fn test_confirm_without_terminal() {
+  let env = Env::new();
+  let auto = || {
+    env
+      .command(env!("CARGO_BIN_EXE_syncnm"), "project")
+      .args(["run", "--auto"])
+      .stdin(Stdio::null())
+      .output()
+      .unwrap()
+  };
+  env.syncnm("project", &["install", "--confirm", "true"]);
+  env.lock("b");
+  let output = auto();
+  assert!(!output.status.success());
+  assert!(String::from_utf8_lossy(&output.stderr).contains("no terminal"));
+  assert!(is_silent(&auto()));
+  assert_eq!(env.calls(), 1);
+  assert!(env.installed("a"));
+
+  env.syncnm("project", &["install", "--quiet", "--confirm", "false"]);
+  auto();
+  assert!(env.installed("b"));
+
+  // nothing is installed to restore it
+  env.syncnm("project", &["install", "--quiet", "--confirm", "true"]);
+  env.lock("a");
+  auto();
+  assert!(env.installed("a"));
+  assert_eq!(env.calls(), 2);
 }
 
 #[test]

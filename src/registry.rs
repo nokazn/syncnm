@@ -7,6 +7,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+  config::ProjectSettings,
   core::APP_NAME,
   errors::{to_error, Error},
   utils::{fs, lock::FileLock},
@@ -25,9 +26,11 @@ pub fn to_state_dir() -> Result<PathBuf> {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct ProjectConfig {
   pub cache_dir: Option<PathBuf>,
+  #[serde(default)]
+  pub settings: ProjectSettings,
 }
 
-type Projects = BTreeMap<PathBuf, ProjectConfig>;
+pub type Projects = BTreeMap<PathBuf, ProjectConfig>;
 
 /// Projects in which the shell hook is allowed to install dependencies.
 /// Installing runs arbitrary scripts of the project, so it must be enabled explicitly.
@@ -43,7 +46,7 @@ impl Registry {
     })
   }
 
-  fn read(&self) -> Result<Projects> {
+  pub fn read(&self) -> Result<Projects> {
     let file_path = self.dir.join(FILE_NAME);
     if !file_path.exists() {
       return Ok(Projects::default());
