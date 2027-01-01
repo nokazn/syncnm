@@ -192,14 +192,20 @@ impl Cache {
   /// Remove caches of the project except for the latest `max_generations`,
   /// and those of all projects which haven't been used for `max_age`
   pub fn prune(&self, max_generations: usize, max_age: Duration) -> Result<()> {
-    self.remove_old_caches(max_generations, max_age)?;
+    // a failure in a project shouldn't prevent the others from being pruned
+    let mut result = self.remove_old_caches(max_generations, max_age);
     for other in self.find_others_with_old_caches(max_age)? {
-      // the project may be restoring one of them now
-      if let Some(_lock) = other.try_lock()? {
-        other.remove_old_caches(usize::MAX, max_age)?;
-      }
+      result = result.and(other.try_remove_expired_caches(max_age));
     }
-    Ok(())
+    result
+  }
+
+  fn try_remove_expired_caches(&self, max_age: Duration) -> Result<()> {
+    // the project may be restoring one of them now
+    match self.try_lock()? {
+      Some(_lock) => self.remove_old_caches(usize::MAX, max_age),
+      None => Ok(()),
+    }
   }
 
   fn find_others_with_old_caches(&self, max_age: Duration) -> Result<Vec<Self>> {
@@ -264,19 +270,33 @@ impl Cache {
 
   /// Remove all caches of the project. node_modules in the project is left as is.
   pub fn clear(&self) -> Result<()> {
-    let caches = self.cache_dir.join(self.id.to_string());
-    if caches.is_dir() {
-      fs::remove_dir_all(caches)?;
-    }
+    Self::remove_dir(&self.cache_dir.join(self.id.to_string()))?;
     self.update(|state| *state = MetadataContents::default())
   }
 
   fn remove_cache(&self, key: &Hash) -> Result<()> {
-    let cache = self.to_cache_path(key);
-    if cache.is_dir() {
-      fs::remove_dir_all(cache)?;
+    Self::remove_dir(&self.to_cache_path(key))
+  }
+
+  /// Rename the directory before removing it, so that a partially removed one is never restored
+  /// even if this is interrupted. What's left then is removed by the next call.
+  fn remove_dir(dir: &Path) -> Result<()> {
+    let removing = Self::to_removing_path(dir);
+    // renaming fails if the destination isn't empty
+    if removing.is_dir() {
+      fs::remove_dir_all(&removing)?;
+    }
+    if dir.is_dir() {
+      fs::rename(dir, &removing)?;
+      fs::remove_dir_all(removing)?;
     }
     Ok(())
+  }
+
+  fn to_removing_path(dir: &Path) -> PathBuf {
+    let mut path = dir.as_os_str().to_os_string();
+    path.push("~");
+    path.into()
   }
 }
 
@@ -499,6 +519,55 @@ mod tests {
     p.cache.prune(0, DAY * 30).unwrap();
     assert_eq!(other.caches(), ["b"]);
     assert!(other.is_current("c"));
+  }
+
+  #[test]
+  fn test_prune_after_interrupted_removal() {
+    let p = Project::new();
+    p.switch("a");
+    p.switch("b");
+    let cache = p.cache.to_cache_path(&key("a"));
+    fs::rename(&cache, Cache::to_removing_path(&cache)).unwrap();
+
+    fs::rename(&p.node_modules, p.node_modules.with_file_name("moved")).unwrap();
+    assert!(!p.cache.restore(&key("a")).unwrap());
+    p.cache.prune(5, DAY * 30).unwrap();
+    assert!(p.caches().is_empty());
+
+    // what's left doesn't prevent a new cache of the same key from being removed
+    let removing = Cache::to_removing_path(&cache);
+    for dir in [&cache, &removing] {
+      fs::create_dir_all(dir.join("foo")).unwrap();
+    }
+    p.cache.remove_cache(&key("a")).unwrap();
+    assert!(p.caches().is_empty());
+  }
+
+  #[test]
+  fn test_prune_others_after_failure() {
+    let p = Project::new();
+    let other = Cache::new(
+      p.cache.base_dir.with_file_name("other"),
+      p.node_modules.with_file_name("other_node_modules"),
+      Some(&p.cache.cache_dir),
+    )
+    .unwrap();
+    let old = CacheMeta { last_used_at: 0 };
+    fs::create_dir_all(other.to_cache_path(&key("a"))).unwrap();
+    other
+      .update(|state| state.caches.insert(key("a"), old.clone()))
+      .unwrap();
+
+    // a file at the destination makes the removal fail
+    let cache = p.cache.to_cache_path(&key("a"));
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(Cache::to_removing_path(&cache), "").unwrap();
+    p.cache
+      .update(|state| state.caches.insert(key("a"), old))
+      .unwrap();
+
+    assert!(p.cache.prune(5, DAY * 30).is_err());
+    assert!(!other.to_cache_path(&key("a")).exists());
   }
 
   #[test]

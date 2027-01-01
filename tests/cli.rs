@@ -524,6 +524,31 @@ fn test_cache_is_disabled_for_shared_stores() {
 }
 
 #[test]
+fn test_caches_are_kept_after_temporary_workspaces() {
+  let env = Env::new();
+  let package_json = fs::read_to_string(env.path("project/package.json")).unwrap();
+  env.syncnm("project", &["install"]);
+  env.lock("b");
+  env.auto();
+
+  fs::write(
+    env.path("project/package.json"),
+    r#"{"workspaces":["packages/*"]}"#,
+  )
+  .unwrap();
+  env.lock("c");
+  env.auto();
+  assert!(env.installed("c"));
+  let calls = env.calls();
+
+  fs::write(env.path("project/package.json"), package_json).unwrap();
+  env.lock("a");
+  env.auto();
+  assert!(env.installed("a"));
+  assert_eq!(env.calls(), calls);
+}
+
+#[test]
 fn test_max_generations() {
   let env = Env::new();
   let caches = || {

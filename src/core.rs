@@ -159,7 +159,13 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
     && config.is_enabled(|| !uses_shared_store(project_root.kind, base_dir));
   // called after syncing, because what's going to be restored may be expired
   let prune = || {
-    let max_generations = if use_cache { config.max_generations } else { 0 };
+    // Caches are kept unless disabled by the settings, because this may be just a temporary state
+    // such as a branch with workspaces or another package manager
+    let max_generations = if config.is_enabled(|| true) {
+      config.max_generations
+    } else {
+      0
+    };
     if let Err(error) = cache.prune(max_generations, config.max_age()) {
       log::warn!("Failed to remove old caches: {error}");
     }
