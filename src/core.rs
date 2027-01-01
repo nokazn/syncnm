@@ -54,13 +54,19 @@ pub fn enable(base_dir: impl AsRef<Path>, cache_dir: Option<PathBuf>) -> Result<
   Ok((base_dir, true))
 }
 
-/// Disable the shell hook in the project, and remove its caches.
+/// Disable the shell hook in the enabled project which contains `dir`, and remove its caches.
 /// Return `None` if it's not enabled.
-pub fn disable(base_dir: impl AsRef<Path>) -> Result<Option<PathBuf>> {
-  let base_dir = normalize_removed_dir(base_dir)?;
+pub fn disable(dir: impl AsRef<Path>) -> Result<Option<PathBuf>> {
+  let dir = normalize_removed_dir(dir)?;
   let registry = Registry::new()?;
-  let config = match registry.find_exact(&base_dir)? {
-    Some(config) => config,
+  let project = if dir.is_dir() {
+    registry.find(&dir)?
+  } else {
+    // a mistyped path must not disable the project around it
+    registry.find_exact(&dir)?.map(|config| (dir, config))
+  };
+  let (base_dir, config) = match project {
+    Some(project) => project,
     None => return Ok(None),
   };
   clear_cache(&base_dir, config);

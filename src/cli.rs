@@ -77,7 +77,7 @@ pub fn run() -> ExitCode {
     )
     .subcommand(
       Command::new(UNINSTALL_CMD)
-        .about("Stop syncing your local project by the shell hook, and remove its caches")
+        .about("Stop syncing the project containing the directory by the shell hook, and remove its caches")
         .arg(base_dir_arg.clone()),
     )
     .subcommand(

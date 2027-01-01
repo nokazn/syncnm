@@ -137,6 +137,33 @@ fn test_auto_only_in_enabled_project() {
 }
 
 #[test]
+fn test_uninstall_from_subdirectory() {
+  let env = Env::new();
+  env.syncnm("project", &["install"]);
+
+  // the parent directory isn't a part of the project
+  let output = env.syncnm(".", &["uninstall"]);
+  assert!(String::from_utf8_lossy(&output.stderr).contains("not enabled"));
+  // mistyped
+  let output = env.syncnm("project", &["uninstall", "scr"]);
+  assert!(String::from_utf8_lossy(&output.stderr).contains("not enabled"));
+
+  for (dir, args) in [
+    ("project/src", vec!["uninstall"]),
+    (".", vec!["uninstall", "project/src"]),
+  ] {
+    env.syncnm("project", &["install"]);
+    let calls = env.calls();
+    let output = env.syncnm(dir, &args);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("disabled in"));
+    env.lock(&format!("changed{calls}"));
+    assert!(is_silent(&env.auto()));
+    assert_eq!(env.calls(), calls);
+  }
+}
+
+#[test]
 fn test_restore_from_cache() {
   let env = Env::new();
   env.syncnm("project", &["install"]);
