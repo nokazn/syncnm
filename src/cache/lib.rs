@@ -1,5 +1,6 @@
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::Result;
 use itertools::Itertools;
@@ -15,9 +16,6 @@ use crate::utils::{
   hash::{Hash, Hashable},
   lock::FileLock,
 };
-
-/// The number of node_modules directories to keep per project, including the one in use
-const MAX_CACHES: usize = 5;
 
 struct ProjectId<'a>(&'a Path);
 
@@ -134,6 +132,9 @@ impl Cache {
     {
       return Ok(None);
     }
+    self.update(|state| {
+      state.caches.insert(key.clone(), CacheMeta::now());
+    })?;
     fs::rename(&self.target_dir, self.to_cache_path(&key))?;
     Ok(Some(key))
   }
@@ -175,40 +176,79 @@ impl Cache {
 
   /// Record that the dependencies of `key` are installed in node_modules
   pub fn save(&self, key: &Hash) -> Result<()> {
-    let now = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .map(|d| d.as_secs())
-      .unwrap_or_default();
     let fingerprint = generate_fingerprint(&self.target_dir);
-    let expired = self.update(|state| {
-      if let Some(previous) = &state.current_hash_key {
-        if let Some(meta) = state.caches.get_mut(previous) {
-          meta.last_used_at = now;
-        }
-      }
+    self.update(|state| {
       state.current_hash_key = Some(key.clone());
       state.fingerprint = fingerprint;
       state.failed_hash_key = None;
       state.last_error = None;
-      state
-        .caches
-        .insert(key.clone(), CacheMeta { last_used_at: now });
-      let expired = state
-        .caches
-        .iter()
-        .filter(|(k, _)| *k != key)
-        .sorted_by_key(|(_, meta)| std::cmp::Reverse(meta.last_used_at))
-        .skip(MAX_CACHES - 1)
-        .map(|(k, _)| k.clone())
-        .collect_vec();
-      state.caches.retain(|k, _| !expired.contains(k));
-      state
-        .aliases
-        .retain(|k, installed| k != key && !expired.contains(installed));
-      expired
+      state.caches.insert(key.clone(), CacheMeta::now());
+      state.aliases.remove(key);
     })?;
     // `key` is in use now, so the cache for it is outdated if exists
-    self.remove_caches(expired.iter().chain([key]))
+    self.remove_cache(key)
+  }
+
+  /// Remove caches of the project except for the latest `max_generations`,
+  /// and those of all projects which haven't been used for `max_age`
+  pub fn prune(&self, max_generations: usize, max_age: Duration) -> Result<()> {
+    self.remove_old_caches(max_generations, max_age)?;
+    for other in self.find_others_with_old_caches(max_age)? {
+      // the project may be restoring one of them now
+      if let Some(_lock) = other.try_lock()? {
+        other.remove_old_caches(usize::MAX, max_age)?;
+      }
+    }
+    Ok(())
+  }
+
+  fn find_others_with_old_caches(&self, max_age: Duration) -> Result<Vec<Self>> {
+    Metadata::new(&self.cache_dir)?
+      .contents
+      .into_iter()
+      .map(|(base_dir, state)| (PathBuf::from(base_dir), state))
+      .filter(|(base_dir, state)| {
+        *base_dir != self.base_dir
+          && state.caches.iter().any(|(key, meta)| {
+            state.current_hash_key.as_ref() != Some(key) && meta.is_older_than(max_age)
+          })
+      })
+      .map(|(base_dir, _)| {
+        Ok(Self {
+          id: ProjectId(&base_dir).generate_hash()?,
+          target_dir: self.target_dir.clone(),
+          cache_dir: self.cache_dir.clone(),
+          base_dir,
+        })
+      })
+      .collect()
+  }
+
+  fn remove_old_caches(&self, max_generations: usize, max_age: Duration) -> Result<()> {
+    let state = self.state()?;
+    let is_current = |key: &Hash| state.current_hash_key.as_ref() == Some(key);
+    let kept = state
+      .caches
+      .iter()
+      .filter(|(key, _)| !is_current(key))
+      // node_modules isn't moved here if it was changed by hand
+      .filter(|(key, meta)| !meta.is_older_than(max_age) && self.to_cache_path(key).is_dir())
+      .sorted_by_key(|(_, meta)| Reverse(meta.last_used_at))
+      .take(max_generations)
+      .map(|(key, _)| key)
+      .collect_vec();
+    let is_kept = |key: &Hash| is_current(key) || kept.contains(&key);
+    if state.caches.keys().all(is_kept) {
+      return Ok(());
+    }
+    // Directories are removed first. Otherwise nothing would refer to those left by an interruption.
+    for key in state.caches.keys().filter(|key| !is_kept(key)) {
+      self.remove_cache(key)?;
+    }
+    self.update(|new_state| {
+      new_state.caches.retain(|key, _| is_kept(key));
+      new_state.aliases.retain(|_, installed| is_kept(installed));
+    })
   }
 
   pub fn set_last_error(&self, message: String) -> Result<()> {
@@ -231,12 +271,10 @@ impl Cache {
     self.update(|state| *state = MetadataContents::default())
   }
 
-  fn remove_caches<'a>(&self, keys: impl Iterator<Item = &'a Hash>) -> Result<()> {
-    for key in keys {
-      let cache = self.to_cache_path(key);
-      if cache.is_dir() {
-        fs::remove_dir_all(cache)?;
-      }
+  fn remove_cache(&self, key: &Hash) -> Result<()> {
+    let cache = self.to_cache_path(key);
+    if cache.is_dir() {
+      fs::remove_dir_all(cache)?;
     }
     Ok(())
   }
@@ -354,23 +392,123 @@ mod tests {
     assert!(p.is_current("a"));
   }
 
-  #[test]
-  fn test_limit_and_clear() {
-    let p = Project::new();
-    let count = || {
-      fs::read_dir(p.cache.cache_dir.join(p.cache.id.to_string()))
-        .map(|caches| caches.count())
-        .unwrap_or_default()
-    };
-    for i in 0..MAX_CACHES + 3 {
-      p.cache.shelve().unwrap();
-      p.install(&i.to_string());
-    }
-    assert_eq!(p.cache.state().unwrap().caches.len(), MAX_CACHES);
-    assert_eq!(count(), MAX_CACHES - 1);
+  const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
+  impl Project {
+    fn switch(&self, name: &str) {
+      self.cache.shelve().unwrap();
+      self.install(name);
+    }
+
+    /// Names of caches, excluding the one in use
+    fn caches(&self) -> Vec<String> {
+      let dir = self.cache.cache_dir.join(self.cache.id.to_string());
+      fs::read_dir(dir)
+        .map(|caches| {
+          caches
+            .map(|cache| cache.unwrap().file_name().into_string().unwrap())
+            .sorted()
+            .collect_vec()
+        })
+        .unwrap_or_default()
+    }
+
+    fn set_age(&self, name: &str, age: Duration) {
+      self
+        .cache
+        .update(|state| {
+          state.caches.get_mut(&key(name)).unwrap().last_used_at =
+            CacheMeta::now().last_used_at - age.as_secs();
+        })
+        .unwrap();
+    }
+  }
+
+  #[test]
+  fn test_prune_by_generations() {
+    let p = Project::new();
+    for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
+      p.switch(name);
+      if i > 0 {
+        let previous = ["a", "b", "c"][i - 1];
+        p.set_age(previous, DAY * (10 - i as u32));
+      }
+    }
+    // the one in use isn't counted
+    p.cache.prune(3, DAY * 30).unwrap();
+    assert_eq!(p.caches(), ["a", "b", "c"]);
+    p.cache.prune(2, DAY * 30).unwrap();
+    assert_eq!(p.caches(), ["b", "c"]);
+    assert_eq!(p.cache.state().unwrap().caches.len(), 3);
+    p.cache.prune(0, DAY * 30).unwrap();
+    assert!(p.caches().is_empty());
+    assert!(p.is_current("d"));
+  }
+
+  #[test]
+  fn test_prune_ignores_generations_without_caches() {
+    let p = Project::new();
+    p.switch("a");
+    p.switch("b");
+    // changed by hand, so "b" isn't moved to the cache
+    fs::create_dir_all(p.node_modules.join("foo")).unwrap();
+    p.switch("c");
+    p.cache.prune(1, DAY * 30).unwrap();
+    assert_eq!(p.caches(), ["a"]);
+  }
+
+  #[test]
+  fn test_prune_by_age() {
+    let p = Project::new();
+    p.switch("a");
+    // the age is counted from when it was last used, not from when it was installed
+    p.set_age("a", DAY * 31);
+    p.switch("b");
+    p.cache.prune(5, DAY * 30).unwrap();
+    assert_eq!(p.caches(), ["a"]);
+
+    p.set_age("a", DAY * 29);
+    p.set_age("b", DAY * 31);
+    p.cache.prune(5, DAY * 30).unwrap();
+    assert_eq!(p.caches(), ["a"]);
+    p.set_age("a", DAY * 31);
+    p.cache.prune(5, DAY * 30).unwrap();
+    assert!(p.caches().is_empty());
+    assert!(p.is_current("b"));
+  }
+
+  #[test]
+  fn test_prune_other_projects() {
+    let p = Project::new();
+    let other = Project {
+      _temp_dir: TempDir::new().unwrap(),
+      node_modules: p.node_modules.with_file_name("other_node_modules"),
+      cache: Cache::new(
+        p.cache.base_dir.with_file_name("other"),
+        p.node_modules.with_file_name("other_node_modules"),
+        Some(&p.cache.cache_dir),
+      )
+      .unwrap(),
+    };
+    for name in ["a", "b", "c"] {
+      other.switch(name);
+    }
+    other.set_age("a", DAY * 31);
+    p.install("a");
+    // the limit of generations isn't applied to others
+    p.cache.prune(0, DAY * 30).unwrap();
+    assert_eq!(other.caches(), ["b"]);
+    assert!(other.is_current("c"));
+  }
+
+  #[test]
+  fn test_clear() {
+    let p = Project::new();
+    p.switch("a");
+    p.switch("b");
+    assert_eq!(p.caches(), ["a"]);
     p.cache.clear().unwrap();
-    assert_eq!(count(), 0);
+    assert!(p.caches().is_empty());
     assert!(p.node_modules.is_dir());
     assert_eq!(p.cache.state().unwrap(), MetadataContents::default());
   }

@@ -3,7 +3,10 @@
 
 use std::{
   fs,
-  os::unix::{fs::PermissionsExt, process::CommandExt},
+  os::unix::{
+    fs::{symlink, PermissionsExt},
+    process::CommandExt,
+  },
   path::PathBuf,
   process::{Command, Output},
   thread,
@@ -55,6 +58,11 @@ impl Env {
     fs::write(self.path("project/package-lock.json"), name).unwrap();
   }
 
+  fn config(&self, contents: &str) {
+    fs::create_dir_all(self.path(".config/syncnm")).unwrap();
+    fs::write(self.path(".config/syncnm/config.toml"), contents).unwrap();
+  }
+
   fn command(&self, program: &str, dir: &str) -> Command {
     let mut command = Command::new(program);
     command
@@ -70,6 +78,8 @@ impl Env {
       )
       .env_remove("XDG_CACHE_HOME")
       .env_remove("XDG_STATE_HOME")
+      .env_remove("XDG_CONFIG_HOME")
+      .env_remove("YARN_NODE_LINKER")
       .env_remove("XDG_DATA_HOME")
       .env_remove("PROMPT_COMMAND");
     command
@@ -463,6 +473,101 @@ fn test_change_cache_dir() {
   let another = env.path("another");
   env.syncnm("project", &["install", "-c", another.to_str().unwrap()]);
   assert_eq!(caches(), 0);
+}
+
+/// Return whether going back to the previous dependencies doesn't need the package manager
+fn is_restored(env: &Env) -> bool {
+  env.syncnm("project", &["install"]);
+  env.lock("b");
+  env.auto();
+  let calls = env.calls();
+  env.lock("a");
+  env.auto();
+  assert!(env.installed("a"));
+  env.calls() == calls
+}
+
+#[test]
+fn test_cache_is_disabled_for_shared_stores() {
+  let with = |package_manager: &str, yarnrc: &str, config: &str| {
+    let env = Env::new();
+    let name = package_manager.split('@').next().unwrap();
+    let lockfile = match name {
+      "npm" => "package-lock.json",
+      "yarn" => "yarn.lock",
+      "pnpm" => "pnpm-lock.yaml",
+      _ => "bun.lock",
+    };
+    // use package-lock.json through the symlink
+    if name != "npm" {
+      fs::rename(env.path("bin/npm"), env.path("bin").join(name)).unwrap();
+      symlink("package-lock.json", env.path("project").join(lockfile)).unwrap();
+    }
+    fs::write(
+      env.path("project/package.json"),
+      format!(r#"{{"packageManager":"{package_manager}"}}"#),
+    )
+    .unwrap();
+    fs::write(env.path("project/.yarnrc.yml"), yarnrc).unwrap();
+    env.config(config);
+    is_restored(&env)
+  };
+  assert!(with("npm@11.0.0", "", ""));
+  assert!(with("yarn@1.22.22", "", ""));
+  assert!(with("yarn@4.0.0", "nodeLinker: node-modules", ""));
+  assert!(!with("yarn@4.0.0", "nodeLinker: pnpm", ""));
+  assert!(!with("pnpm@10.0.0", "", ""));
+  assert!(!with("bun@1.3.0", "", ""));
+
+  assert!(with("pnpm@10.0.0", "", "[cache]\nenabled = true"));
+  assert!(!with("npm@11.0.0", "", "[cache]\nenabled = false"));
+}
+
+#[test]
+fn test_max_generations() {
+  let env = Env::new();
+  let caches = || {
+    let project = fs::read_dir(env.path("caches"))
+      .unwrap()
+      .map(|entry| entry.unwrap().path())
+      .find(|path| path.is_dir());
+    project.map_or(0, |dir| fs::read_dir(dir).unwrap().count())
+  };
+  let dir = env.path("caches");
+  env.syncnm("project", &["install", "-c", dir.to_str().unwrap()]);
+  for name in ["b", "c", "d", "e", "f", "g", "h"] {
+    env.lock(name);
+    env.auto();
+  }
+  assert_eq!(caches(), 5);
+
+  env.config("[cache]\nmax_generations = 2");
+  env.lock("i");
+  env.auto();
+  assert_eq!(caches(), 2);
+
+  // what's left is removed after it's disabled
+  env.config("[cache]\nenabled = false");
+  env.lock("j");
+  env.auto();
+  assert!(env.installed("j"));
+  assert_eq!(caches(), 0);
+}
+
+#[test]
+fn test_invalid_config_is_reported_once() {
+  let env = Env::new();
+  env.syncnm("project", &["install"]);
+  env.config("[cache]\nmax_generation = 2");
+  env.lock("b");
+  let output = env.auto();
+  assert!(String::from_utf8_lossy(&output.stderr).contains("config.toml"));
+  assert!(is_silent(&env.auto()));
+  assert_eq!(env.calls(), 1);
+
+  env.config("[cache]\nmax_generations = 2");
+  env.auto();
+  assert!(env.installed("b"));
 }
 
 #[test]

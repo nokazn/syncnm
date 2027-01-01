@@ -2,6 +2,7 @@ use std::process::ExitCode;
 
 mod cache;
 mod cli;
+mod config;
 mod core;
 mod errors;
 mod project;

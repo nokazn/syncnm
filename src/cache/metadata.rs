@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,21 @@ pub struct CacheMeta {
   /// UNIX time in seconds
   #[serde(default)]
   pub last_used_at: u64,
+}
+
+impl CacheMeta {
+  pub fn now() -> Self {
+    Self {
+      last_used_at: SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default(),
+    }
+  }
+
+  pub fn is_older_than(&self, age: Duration) -> bool {
+    Self::now().last_used_at.saturating_sub(self.last_used_at) > age.as_secs()
+  }
 }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Debug, Default)]

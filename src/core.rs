@@ -8,8 +8,9 @@ use anyhow::Result;
 
 use crate::{
   cache::Cache,
+  config::Config,
   errors::Error,
-  project::{Lockfile, PackageManager, ProjectRoot},
+  project::{uses_shared_store, Lockfile, PackageManager, ProjectRoot},
   registry::{ProjectConfig, Registry},
   utils::{
     hash::{Hash, Hashable},
@@ -152,8 +153,17 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
     return Ok(outcome);
   }
 
+  let config = Config::load()?.cache;
   // node_modules in each workspace isn't cached, so just let the package manager update them
-  let use_cache = !project_root.has_workspaces();
+  let use_cache = !project_root.has_workspaces()
+    && config.is_enabled(|| !uses_shared_store(project_root.kind, base_dir));
+  // called after syncing, because what's going to be restored may be expired
+  let prune = || {
+    let max_generations = if use_cache { config.max_generations } else { 0 };
+    if let Err(error) = cache.prune(max_generations, config.max_age()) {
+      log::warn!("Failed to remove old caches: {error}");
+    }
+  };
   let shelved = if use_cache {
     // this fails if the cache directory is on another file system
     cache.shelve().unwrap_or_else(|error| {
@@ -169,6 +179,7 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
       false
     });
   if restored {
+    prune();
     return Ok(Outcome::Restored);
   }
 
@@ -201,6 +212,7 @@ fn sync(base_dir: &Path, cache: &Cache, auto: bool) -> Result<Outcome> {
       if had_lockfile && key_before != key {
         cache.add_alias(key_before, key)?;
       }
+      prune();
       Ok(Outcome::Installed)
     }
     Err(error) => {
