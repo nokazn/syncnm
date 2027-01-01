@@ -338,7 +338,10 @@ function mark; set -l s $status; printf '@@%s@@\n' BEGIN; return $s; end"#,
       ),
       _ => unreachable!(),
     };
-    self.write(rc, &format!("{prompt}\n{before}\n{setup}\nmark\n"));
+    // replaced at once, because another terminal may be reading it
+    let new_rc = format!("{rc}.new");
+    self.write(&new_rc, &format!("{prompt}\n{before}\n{setup}\nmark\n"));
+    fs::rename(self.path(&new_rc), self.path(rc)).unwrap();
     Shell::spawn(self.command(shell, dir))
   }
 }
