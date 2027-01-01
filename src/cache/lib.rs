@@ -558,10 +558,22 @@ mod tests {
       .update(|state| state.caches.insert(key("a"), old.clone()))
       .unwrap();
 
-    // a file at the destination makes the removal fail
     let cache = p.cache.to_cache_path(&key("a"));
     fs::create_dir_all(&cache).unwrap();
+    // a file at the destination makes the removal fail
+    #[cfg(not(windows))]
     fs::write(Cache::to_removing_path(&cache), "").unwrap();
+    // Windows replaces the file, but never moves a directory which has a file in use
+    #[cfg(windows)]
+    let _file = {
+      use std::os::windows::fs::OpenOptionsExt;
+      fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(cache.join("in_use"))
+        .unwrap()
+    };
     p.cache
       .update(|state| state.caches.insert(key("a"), old))
       .unwrap();
