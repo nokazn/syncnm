@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{errors::Error, utils};
 
-use super::package_manager::PackageManagerKind;
+use super::{package_manager::PackageManagerKind, yarn::find_negate_semantics};
 
 #[derive(Debug)]
 pub struct Workspaces {
@@ -16,12 +16,20 @@ pub struct Workspaces {
 }
 
 impl Workspaces {
-  pub fn new(base_dir: PathBuf, kind: PackageManagerKind, patterns: Option<Vec<String>>) -> Self {
+  /// `package_manager` is the field of package.json
+  pub fn new(
+    base_dir: PathBuf,
+    kind: PackageManagerKind,
+    package_manager: Option<&str>,
+    patterns: Option<Vec<String>>,
+  ) -> Self {
     Self {
       packages: match &kind {
         PackageManagerKind::Npm => Workspaces::resolve_npm_workspaces(base_dir, patterns),
         PackageManagerKind::Bun => Workspaces::resolve_bun_workspaces(base_dir, patterns),
-        PackageManagerKind::Yarn => Workspaces::resolve_yarn_workspaces(base_dir, patterns),
+        PackageManagerKind::Yarn => {
+          Workspaces::resolve_yarn_workspaces(base_dir, package_manager, patterns)
+        }
         PackageManagerKind::Pnpm => Workspaces::resolve_pnpm_workspaces(base_dir),
       },
     }
@@ -33,10 +41,18 @@ impl Workspaces {
     utils::glob::collect(&base_dir, patterns, true)
   }
 
-  /// Evaluate the given patterns individually and return the paths of matched entries in case of yarn.
-  /// - [Workspaces | yarn](https://classic.yarnpkg.com/en/docs/workspaces)
-  fn resolve_yarn_workspaces(base_dir: PathBuf, patterns: Option<Vec<String>>) -> Vec<PathBuf> {
-    utils::glob::collect(&base_dir, patterns, false)
+  /// Yarn 1 evaluates patterns individually, so that negate patterns match nothing.
+  /// - [Workspaces | yarn (classic)](https://classic.yarnpkg.com/en/docs/workspaces)
+  /// - [Workspaces | yarn](https://yarnpkg.com/features/workspaces)
+  fn resolve_yarn_workspaces(
+    base_dir: PathBuf,
+    package_manager: Option<&str>,
+    patterns: Option<Vec<String>>,
+  ) -> Vec<PathBuf> {
+    match find_negate_semantics(&base_dir, package_manager) {
+      Some(semantics) => utils::glob::collect_with_semantics(&base_dir, patterns, semantics),
+      None => utils::glob::collect(&base_dir, patterns, false),
+    }
   }
 
   /// Support full glob syntax including negate patterns, which don't depend on the order unlike npm.
@@ -113,7 +129,7 @@ mod tests {
         .map(|p| clean_path_separator(p).to_string_lossy().to_string())
         .collect::<Vec<_>>()
     });
-    let workspaces = Workspaces::new(base_dir.clone(), case.input.1, patterns);
+    let workspaces = Workspaces::new(base_dir.clone(), case.input.1, None, patterns);
     assert_eq!(
       workspaces
         .packages

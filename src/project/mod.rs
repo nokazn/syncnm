@@ -5,6 +5,7 @@ mod package_json;
 mod package_manager;
 mod shared_store;
 mod workspaces;
+mod yarn;
 
 pub use crate::project::lib::ProjectRoot;
 pub use crate::project::lockfile::Lockfile;

@@ -1822,6 +1822,18 @@ fn spec_08_yarn_workspaces_object() {
 }
 
 #[test]
+fn spec_08_yarn_excluded_workspaces() {
+  let env = Env::new();
+  let mut package = package_json(A);
+  package["private"] = json!(true);
+  package["packageManager"] = json!("yarn@4.0.0");
+  package["workspaces"] = json!(["packages/*", "!packages/y"]);
+  env.json("project/package.json", &package);
+  env.write("project/yarn.lock", &lockfile(A));
+  assert_workspaces(&env, "yarn", "packages/x", Some("packages/y"));
+}
+
+#[test]
 fn spec_08_bun_workspaces() {
   let env = workspaces("bun", "bun.lock", json!(["packages/*", "!packages/y"]));
   assert_workspaces(&env, "bun", "packages/x", Some("packages/y"));
