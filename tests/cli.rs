@@ -3,9 +3,12 @@
 
 use std::{
   fs,
-  os::unix::{fs::PermissionsExt, process::CommandExt},
+  os::unix::{
+    fs::{symlink, PermissionsExt},
+    process::CommandExt,
+  },
   path::PathBuf,
-  process::{Command, Output},
+  process::{Command, Output, Stdio},
   thread,
   time::Duration,
 };
@@ -44,6 +47,7 @@ impl Env {
     fs::set_permissions(env.path("bin/npm"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(env.path("project/package.json"), "{}").unwrap();
     env.lock("a");
+    env.config("");
     env
   }
 
@@ -53,6 +57,13 @@ impl Env {
 
   fn lock(&self, name: &str) {
     fs::write(self.path("project/package-lock.json"), name).unwrap();
+  }
+
+  /// There's no terminal to confirm the installation in these tests
+  fn config(&self, contents: &str) {
+    let contents = format!("[install]\nconfirm = false\n{contents}");
+    fs::create_dir_all(self.path(".config/syncnm")).unwrap();
+    fs::write(self.path(".config/syncnm/config.toml"), contents).unwrap();
   }
 
   fn command(&self, program: &str, dir: &str) -> Command {
@@ -70,6 +81,8 @@ impl Env {
       )
       .env_remove("XDG_CACHE_HOME")
       .env_remove("XDG_STATE_HOME")
+      .env_remove("XDG_CONFIG_HOME")
+      .env_remove("YARN_NODE_LINKER")
       .env_remove("XDG_DATA_HOME")
       .env_remove("PROMPT_COMMAND");
     command
@@ -492,6 +505,126 @@ fn test_change_cache_dir() {
   assert_eq!(caches(), 0);
 }
 
+/// Return whether going back to the previous dependencies doesn't need the package manager
+fn is_restored(env: &Env) -> bool {
+  env.syncnm("project", &["install"]);
+  env.lock("b");
+  env.auto();
+  let calls = env.calls();
+  env.lock("a");
+  env.auto();
+  assert!(env.installed("a"));
+  env.calls() == calls
+}
+
+#[test]
+fn test_cache_is_disabled_for_shared_stores() {
+  let with = |package_manager: &str, yarnrc: &str, config: &str| {
+    let env = Env::new();
+    let name = package_manager.split('@').next().unwrap();
+    let lockfile = match name {
+      "npm" => "package-lock.json",
+      "yarn" => "yarn.lock",
+      "pnpm" => "pnpm-lock.yaml",
+      _ => "bun.lock",
+    };
+    // use package-lock.json through the symlink
+    if name != "npm" {
+      fs::rename(env.path("bin/npm"), env.path("bin").join(name)).unwrap();
+      symlink("package-lock.json", env.path("project").join(lockfile)).unwrap();
+    }
+    fs::write(
+      env.path("project/package.json"),
+      format!(r#"{{"packageManager":"{package_manager}"}}"#),
+    )
+    .unwrap();
+    fs::write(env.path("project/.yarnrc.yml"), yarnrc).unwrap();
+    env.config(config);
+    is_restored(&env)
+  };
+  assert!(with("npm@11.0.0", "", ""));
+  assert!(with("yarn@1.22.22", "", ""));
+  assert!(with("yarn@4.0.0", "nodeLinker: node-modules", ""));
+  assert!(!with("yarn@4.0.0", "nodeLinker: pnpm", ""));
+  assert!(!with("pnpm@10.0.0", "", ""));
+  assert!(!with("bun@1.3.0", "", ""));
+
+  assert!(with("pnpm@10.0.0", "", "[cache]\nenabled = true"));
+  assert!(!with("npm@11.0.0", "", "[cache]\nenabled = false"));
+}
+
+#[test]
+fn test_caches_are_kept_after_temporary_workspaces() {
+  let env = Env::new();
+  let package_json = fs::read_to_string(env.path("project/package.json")).unwrap();
+  env.syncnm("project", &["install"]);
+  env.lock("b");
+  env.auto();
+
+  fs::write(
+    env.path("project/package.json"),
+    r#"{"workspaces":["packages/*"]}"#,
+  )
+  .unwrap();
+  env.lock("c");
+  env.auto();
+  assert!(env.installed("c"));
+  let calls = env.calls();
+
+  fs::write(env.path("project/package.json"), package_json).unwrap();
+  env.lock("a");
+  env.auto();
+  assert!(env.installed("a"));
+  assert_eq!(env.calls(), calls);
+}
+
+#[test]
+fn test_max_generations() {
+  let env = Env::new();
+  let caches = || {
+    let project = fs::read_dir(env.path("caches"))
+      .unwrap()
+      .map(|entry| entry.unwrap().path())
+      .find(|path| path.is_dir());
+    project.map_or(0, |dir| fs::read_dir(dir).unwrap().count())
+  };
+  let dir = env.path("caches");
+  env.syncnm("project", &["install", "-c", dir.to_str().unwrap()]);
+  for name in ["b", "c", "d", "e", "f", "g", "h"] {
+    env.lock(name);
+    env.auto();
+  }
+  assert_eq!(caches(), 5);
+
+  env.config("[cache]\nmax_generations = 2");
+  env.lock("i");
+  env.auto();
+  assert_eq!(caches(), 2);
+
+  // what's left is removed after it's disabled
+  env.config("[cache]\nenabled = false");
+  env.lock("j");
+  env.auto();
+  assert!(env.installed("j"));
+  assert_eq!(caches(), 0);
+}
+
+#[test]
+fn test_invalid_config_is_reported_once() {
+  let env = Env::new();
+  env.syncnm("project", &["install"]);
+  env.config("[cache]\nmax_generation = 2");
+  env.lock("b");
+  let output = env.auto();
+  assert!(String::from_utf8_lossy(&output.stderr).contains("config.toml"));
+  assert!(is_silent(&env.auto()));
+  assert_eq!(env.calls(), 1);
+
+  env.config("[cache]\nmax_generations = 2");
+  env.auto();
+  assert!(env.installed("b"));
+}
+
 #[test]
 fn test_uninstall_without_cache_dir() {
   let env = Env::new();
@@ -502,6 +635,120 @@ fn test_uninstall_without_cache_dir() {
   assert!(env.syncnm("project", &["uninstall"]).status.success());
   env.lock("b");
   assert!(is_silent(&env.auto()));
+}
+
+#[test]
+fn test_settings_of_project() {
+  let env = Env::new();
+  let install = |args: &[&str]| {
+    let output = env.syncnm("project", &[&["install", "--quiet"], args].concat());
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stderr).into_owned()
+  };
+  let dir = env.path("caches");
+  let options = ["--max-generations", "1", "-c", dir.to_str().unwrap()];
+  assert!(install(&options).contains("enabled in"));
+  assert_eq!(install(&["--max-generations", "1"]), "");
+  // the others are left as they are
+  assert!(install(&["--max-age-days", "7"]).contains("updated settings in"));
+  assert_eq!(
+    install(&["--max-generations", "1", "--max-age-days", "7"]),
+    ""
+  );
+  assert_eq!(install(&[]), "");
+
+  let caches = || {
+    let project = fs::read_dir(&dir)
+      .unwrap()
+      .map(|entry| entry.unwrap().path())
+      .find(|path| path.is_dir());
+    project.map_or(0, |dir| fs::read_dir(dir).unwrap().count())
+  };
+  for name in ["a", "b", "c", "d"] {
+    env.lock(name);
+    env.auto();
+  }
+  assert_eq!(caches(), 1);
+  install(&["--cache", "false"]);
+  env.lock("e");
+  env.auto();
+  assert_eq!(caches(), 0);
+}
+
+#[test]
+fn test_confirm_without_terminal() {
+  let env = Env::new();
+  let auto = || {
+    env
+      .command(env!("CARGO_BIN_EXE_syncnm"), "project")
+      .args(["run", "--auto"])
+      .stdin(Stdio::null())
+      .output()
+      .unwrap()
+  };
+  env.syncnm("project", &["install", "--confirm", "true"]);
+  env.lock("b");
+  let output = auto();
+  assert!(!output.status.success());
+  assert!(String::from_utf8_lossy(&output.stderr).contains("no terminal"));
+  assert!(is_silent(&auto()));
+  assert_eq!(env.calls(), 1);
+  assert!(env.installed("a"));
+
+  // reported again for other dependencies
+  env.lock("c");
+  assert!(!auto().status.success());
+  assert!(is_silent(&auto()));
+  env.lock("b");
+
+  env.syncnm("project", &["install", "--quiet", "--confirm", "false"]);
+  auto();
+  assert!(env.installed("b"));
+
+  // nothing is installed to restore it
+  env.syncnm("project", &["install", "--quiet", "--confirm", "true"]);
+  env.lock("a");
+  auto();
+  assert!(env.installed("a"));
+  assert_eq!(env.calls(), 2);
+}
+
+#[test]
+fn test_confirm_if_restoring_fails() {
+  let env = Env::new();
+  // the default one depends on the OS
+  let cache_dir = env.path("caches");
+  let options = ["--confirm", "true", "-c", cache_dir.to_str().unwrap()];
+  env.syncnm("project", &[&["install"], &options[..]].concat());
+  env.lock("b");
+  env.syncnm("project", &["run"]);
+  assert_eq!(env.calls(), 2);
+
+  // the current node_modules can't be moved, because the destination is a file
+  let cached = fs::read_dir(&cache_dir)
+    .unwrap()
+    .map(|entry| entry.unwrap().path())
+    .find(|path| path.is_dir())
+    .unwrap();
+  let metadata = fs::read_to_string(cache_dir.join("metadata.json")).unwrap();
+  let current = metadata
+    .split_once("\"current_hash_key\":\"")
+    .and_then(|(_, rest)| rest.split_once('"'))
+    .unwrap()
+    .0;
+  fs::write(cached.join(current), "").unwrap();
+
+  env.lock("a");
+  let output = env
+    .command(env!("CARGO_BIN_EXE_syncnm"), "project")
+    .args(["run", "--auto"])
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(stderr.contains("no terminal"), "{stderr}");
+  assert_eq!(env.calls(), 2);
+  assert!(env.installed("b"));
 }
 
 #[test]

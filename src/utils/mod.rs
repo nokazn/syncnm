@@ -6,4 +6,6 @@ pub mod map;
 pub mod option;
 pub mod path;
 pub mod result;
+#[cfg(unix)]
+pub mod terminal;
 pub mod tests;

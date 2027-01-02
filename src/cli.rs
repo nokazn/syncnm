@@ -10,8 +10,10 @@ use clap::{builder::PossibleValuesParser, value_parser, Arg, ArgAction, ArgMatch
 use strum::IntoEnumIterator;
 
 use crate::{
-  core::{self, Outcome, APP_NAME},
+  config::ProjectSettings,
+  core::{self, Outcome, Registration, APP_NAME},
   errors::{to_error, Error},
+  registry::ProjectConfig,
   shell::{quote_path, Shell, SHELL_ENV},
 };
 
@@ -22,6 +24,10 @@ const HOOK_CMD: &str = "hook";
 
 const BASE_DIR_ARG: &str = "base_dir";
 const CACHE_DIR_ARG: &str = "cache_dir";
+const CACHE_ARG: &str = "cache";
+const MAX_GENERATIONS_ARG: &str = "max_generations";
+const MAX_AGE_DAYS_ARG: &str = "max_age_days";
+const CONFIRM_ARG: &str = "confirm";
 const AUTO_ARG: &str = "auto";
 const QUIET_ARG: &str = "quiet";
 const SHELL_ARG: &str = "shell";
@@ -54,6 +60,32 @@ pub fn run() -> ExitCode {
         .about("Allow the shell hook to sync your local project, and sync it now")
         .arg(base_dir_arg.clone())
         .arg(cache_dir_arg.clone())
+        .arg(
+          Arg::new(CACHE_ARG)
+            .long("cache")
+            .value_parser(value_parser!(bool))
+            .help("Whether to keep node_modules for the previous dependencies in this project"),
+        )
+        .arg(
+          Arg::new(MAX_GENERATIONS_ARG)
+            .long("max-generations")
+            .value_name("COUNT")
+            .value_parser(value_parser!(usize))
+            .help("The number of caches to keep for this project"),
+        )
+        .arg(
+          Arg::new(MAX_AGE_DAYS_ARG)
+            .long("max-age-days")
+            .value_name("DAYS")
+            .value_parser(value_parser!(u64))
+            .help("Days to keep caches of this project since they were last used"),
+        )
+        .arg(
+          Arg::new(CONFIRM_ARG)
+            .long("confirm")
+            .value_parser(value_parser!(bool))
+            .help("Whether the shell hook asks before installing dependencies of this project"),
+        )
         .arg(
           Arg::new(QUIET_ARG)
             .long("quiet")
@@ -124,11 +156,22 @@ fn to_cache_dir(args: &ArgMatches) -> Option<PathBuf> {
 
 fn install(args: &ArgMatches) -> Result<()> {
   let quiet = args.get_flag(QUIET_ARG);
-  let (base_dir, changed) = core::enable(to_base_dir(args), to_cache_dir(args))?;
-  if quiet && !changed {
-    return Ok(());
-  }
-  eprintln!("{APP_NAME}: enabled in {}", base_dir.display());
+  let config = ProjectConfig {
+    cache_dir: to_cache_dir(args),
+    settings: ProjectSettings {
+      cache: args.get_one(CACHE_ARG).copied(),
+      max_generations: args.get_one(MAX_GENERATIONS_ARG).copied(),
+      max_age_days: args.get_one(MAX_AGE_DAYS_ARG).copied(),
+      confirm: args.get_one(CONFIRM_ARG).copied(),
+    },
+  };
+  let (base_dir, registration) = core::enable(to_base_dir(args), config)?;
+  let message = match registration {
+    Registration::Unchanged if quiet => return Ok(()),
+    Registration::Updated => "updated settings",
+    Registration::Added | Registration::Unchanged => "enabled",
+  };
+  eprintln!("{APP_NAME}: {message} in {}", base_dir.display());
   if env::var_os(SHELL_ENV).is_none() {
     eprintln!(
       "{APP_NAME}: the shell hook is not loaded. Add `eval \"$({APP_NAME} {HOOK_CMD} zsh)\"` to ~/.zshrc (see `{APP_NAME} {HOOK_CMD} --help` for other shells)"
@@ -157,6 +200,10 @@ fn run_auto(args: &ArgMatches) -> Result<()> {
   })?;
   match outcome {
     Outcome::Restored => eprintln!("{APP_NAME}: restored node_modules from the cache"),
+    Outcome::Declined(base_dir) => eprintln!(
+      "{APP_NAME}: not asked again until dependencies change. Run `{APP_NAME} {RUN_CMD} {}` to install",
+      quote_path(base_dir)
+    ),
     Outcome::Busy => eprintln!("{APP_NAME}: another process is syncing this project"),
     Outcome::Installed | Outcome::UpToDate | Outcome::Skipped => {}
   }
