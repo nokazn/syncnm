@@ -88,7 +88,7 @@ impl ProjectRoot {
         original: original.clone(),
         kind,
         root: PackageDependencies::new(original.clone()),
-        workspaces: Self::resolve_workspaces(&base_dir, kind, original.workspaces)?,
+        workspaces: Self::resolve_workspaces(&base_dir, kind, original)?,
         pnpm_workspace: match kind {
           PackageManagerKind::Pnpm => PnpmWorkspace::read(&base_dir).ok(),
           _ => None,
@@ -116,9 +116,14 @@ impl ProjectRoot {
   fn resolve_workspaces(
     base_dir: impl AsRef<Path>,
     kind: PackageManagerKind,
-    patterns: Option<Vec<String>>,
+    original: PackageJson,
   ) -> Result<BTreeMap<String, WorkspacePackage>> {
-    let workspaces = Workspaces::new(base_dir.as_ref().to_path_buf(), kind, patterns);
+    let workspaces = Workspaces::new(
+      base_dir.as_ref().to_path_buf(),
+      kind,
+      original.packageManager.as_deref(),
+      original.workspaces,
+    );
     let mut workspace_map = BTreeMap::<String, WorkspacePackage>::new();
     for path in workspaces.packages.iter() {
       let w = match WorkspacePackage::new(path, kind) {

@@ -65,7 +65,7 @@ pub fn collect_with_unordered_negate(
     .partition(|(_, negate, _)| *negate);
   let exclusions = negated
     .iter()
-    .flat_map(|(pattern, ..)| to_exclusions(pattern))
+    .flat_map(|(pattern, ..)| to_exclusions(pattern, true))
     .collect::<Vec<_>>();
   let is_excluded = |entry: &Path| {
     let entry = normalize(entry);
@@ -92,8 +92,93 @@ pub fn collect_with_unordered_negate(
   run_in_base_dir(base_dir, collect, None)
 }
 
-/// `dir/**` excludes `dir` itself as well, but `{dir/**,other}` doesn't
-fn to_exclusions(pattern: &str) -> Vec<Pattern> {
+/// How negate patterns work, which differs by the library used by each version of Yarn
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NegateSemantics {
+  /// Yarn 2 and 3: apply only to patterns written before them
+  /// - [generateGlobTasks | globby](https://github.com/sindresorhus/globby/blob/v11.0.1/index.js)
+  Globby,
+  /// Yarn 4: apply regardless of the order
+  /// - [getNegativePatternsAsPositive | fast-glob](https://github.com/mrmlnc/fast-glob/blob/3.3.2/src/managers/tasks.ts)
+  FastGlob,
+  /// Yarn 6: apply regardless of the order, and never to descendants of matched directories
+  /// - [WorkspacePatterns | yarn](https://github.com/yarnpkg/zpm/blob/v6.0.0-rc.25/packages/zpm/src/project.rs)
+  GlobSet,
+}
+
+pub fn collect_with_semantics(
+  base_dir: &PathBuf,
+  patterns: Option<Vec<String>>,
+  semantics: NegateSemantics,
+) -> Vec<PathBuf> {
+  let prunes = semantics != NegateSemantics::GlobSet;
+  let patterns = patterns.unwrap_or_default();
+  let exclusions = patterns
+    .iter()
+    .enumerate()
+    .filter_map(|(i, pattern)| Some((i, pattern.strip_prefix(NEGATE)?)))
+    .filter(|(_, pattern)| {
+      semantics == NegateSemantics::FastGlob || !pattern.ends_with(is_separator)
+    })
+    .flat_map(|(i, pattern)| {
+      to_exclusions(pattern, prunes)
+        .into_iter()
+        .map(move |exclusion| (i, exclusion))
+    })
+    .collect::<Vec<_>>();
+  let is_excluded = |index: usize, path: &Path| {
+    exclusions
+      .iter()
+      .filter(|(i, _)| semantics != NegateSemantics::Globby || *i > index)
+      .any(|(_, exclusion)| exclusion.matches_path_with(path, MATCH_OPTIONS))
+  };
+
+  let collect = || {
+    patterns
+      .iter()
+      .enumerate()
+      .filter(|(_, pattern)| !pattern.starts_with(NEGATE))
+      .flat_map(|(i, pattern)| {
+        expand_braces(pattern)
+          .into_iter()
+          .filter_map(|pattern| {
+            let root = to_search_root(&pattern);
+            Some((root, resolve_glob(pattern, false).0?))
+          })
+          .flat_map(|(root, entries)| entries.into_iter().map(move |entry| (root.clone(), entry)))
+          .filter(|(root, entry)| {
+            let entry = normalize(entry);
+            let excluded = entry
+              .ancestors()
+              .take_while(|path| path != root)
+              .take(if prunes { usize::MAX } else { 1 })
+              .any(|path| is_excluded(i, path));
+            !excluded
+          })
+          .map(|(_, entry)| entry)
+          .collect::<Vec<_>>()
+      })
+      .filter_map(|entry| to_absolute_path(entry).ok())
+      .unique()
+      .collect::<Vec<_>>()
+  };
+
+  run_in_base_dir(base_dir, collect, None)
+}
+
+/// The directory from which entries are searched. Excluding it doesn't affect its descendants.
+fn to_search_root(pattern: &str) -> PathBuf {
+  let pattern = pattern.trim_end_matches(is_separator);
+  let end = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
+  let root = pattern[..end]
+    .rfind(is_separator)
+    .map(|i| &pattern[..i])
+    .unwrap_or_default();
+  normalize(Path::new(root))
+}
+
+/// With `includes_parent`, `dir/**` excludes `dir` itself as well, but `{dir/**,other}` doesn't
+fn to_exclusions(pattern: &str, includes_parent: bool) -> Vec<Pattern> {
   let pattern = pattern
     .trim_start_matches("./")
     .trim_end_matches(is_separator)
@@ -101,7 +186,8 @@ fn to_exclusions(pattern: &str) -> Vec<Pattern> {
     .replace("[^", "[!");
   let parent = pattern
     .strip_suffix("**")
-    .and_then(|p| p.strip_suffix(is_separator));
+    .and_then(|p| p.strip_suffix(is_separator))
+    .filter(|_| includes_parent);
   [Some(pattern.as_str()), parent]
     .into_iter()
     .flatten()
@@ -499,6 +585,151 @@ mod tests {
     "only_negated" => UnorderedNegateTestCase {
       input: vec!["!packages/c"],
       expected: vec![],
+    },
+  }
+
+  struct SemanticsTestCase {
+    input: Vec<&'static str>,
+    globby: Vec<&'static str>,
+    fast_glob: Vec<&'static str>,
+    glob_set: Vec<&'static str>,
+  }
+
+  /// Expected values are the same as `yarn workspaces list` of Yarn 2.4.3, 3.8.7, 4.19.0 and 6.0.0-rc.25
+  fn test_collect_with_semantics_each(case: SemanticsTestCase) {
+    let tmp_dir = TempDir::new().unwrap();
+    for package in ["a", "b", "c", "c/sub"] {
+      let dir = tmp_dir.path().join("packages").join(package);
+      fs::create_dir_all(&dir).unwrap();
+      File::create(dir.join("package.json")).unwrap();
+    }
+    let base_dir = tmp_dir.path().canonicalize().unwrap();
+    let patterns = case.input.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+
+    for (semantics, expected) in [
+      (NegateSemantics::Globby, case.globby),
+      (NegateSemantics::FastGlob, case.fast_glob),
+      (NegateSemantics::GlobSet, case.glob_set),
+    ] {
+      assert_eq!(
+        collect_with_semantics(&base_dir, Some(patterns.clone()), semantics)
+          .iter()
+          .map(|p| p.canonicalize().unwrap())
+          .filter(|p| p.join("package.json").exists())
+          .collect::<Vec<_>>(),
+        expected
+          .iter()
+          .map(|p| base_dir.join("packages").join(p))
+          .collect::<Vec<_>>(),
+        "{semantics:?}"
+      );
+    }
+  }
+
+  test_each_serial! {
+    test_collect_with_semantics,
+    test_collect_with_semantics_each,
+    "after_glob" => SemanticsTestCase {
+      input: vec!["packages/*", "!packages/c"],
+      globby: vec!["a", "b"],
+      fast_glob: vec!["a", "b"],
+      glob_set: vec!["a", "b"],
+    },
+    "before_glob" => SemanticsTestCase {
+      input: vec!["!packages/c", "packages/*"],
+      globby: vec!["a", "b", "c"],
+      fast_glob: vec!["a", "b"],
+      glob_set: vec!["a", "b"],
+    },
+    "between_globs" => SemanticsTestCase {
+      input: vec!["packages/a", "!packages/*", "packages/b"],
+      globby: vec!["b"],
+      fast_glob: vec![],
+      glob_set: vec![],
+    },
+    "exact_path" => SemanticsTestCase {
+      input: vec!["packages/c", "!packages/c"],
+      globby: vec![],
+      fast_glob: vec![],
+      glob_set: vec![],
+    },
+    "exact_path_after_negated" => SemanticsTestCase {
+      input: vec!["packages/*", "!packages/c", "packages/c"],
+      globby: vec!["a", "b", "c"],
+      fast_glob: vec!["a", "b"],
+      glob_set: vec!["a", "b"],
+    },
+    "trailing_slash" => SemanticsTestCase {
+      input: vec!["packages/*", "!packages/c/"],
+      globby: vec!["a", "b", "c"],
+      fast_glob: vec!["a", "b"],
+      glob_set: vec!["a", "b", "c"],
+    },
+    "dot_in_glob" => SemanticsTestCase {
+      input: vec!["./packages/*", "!packages/c"],
+      globby: vec!["a", "b"],
+      fast_glob: vec!["a", "b"],
+      glob_set: vec!["a", "b"],
+    },
+    "dot_in_negated" => SemanticsTestCase {
+      input: vec!["packages/*", "!./packages/c"],
+      globby: vec!["a", "b"],
+      fast_glob: vec!["a", "b"],
+      glob_set: vec!["a", "b"],
+    },
+    "braces" => SemanticsTestCase {
+      input: vec!["packages/{b,c}", "!packages/c"],
+      globby: vec!["b"],
+      fast_glob: vec!["b"],
+      glob_set: vec!["b"],
+    },
+    "negated_braces" => SemanticsTestCase {
+      input: vec!["packages/*", "!packages/{b,c}"],
+      globby: vec!["a"],
+      fast_glob: vec!["a"],
+      glob_set: vec!["a"],
+    },
+    "nested_package" => SemanticsTestCase {
+      input: vec!["packages/**", "!packages/c"],
+      globby: vec!["a", "b"],
+      fast_glob: vec!["a", "b"],
+      glob_set: vec!["a", "b", "c/sub"],
+    },
+    "nested_package_by_exact_path" => SemanticsTestCase {
+      input: vec!["packages/c/sub", "!packages/c"],
+      globby: vec!["c/sub"],
+      fast_glob: vec!["c/sub"],
+      glob_set: vec!["c/sub"],
+    },
+    "nested_package_by_own_glob" => SemanticsTestCase {
+      input: vec!["packages/c/*", "!packages/c"],
+      globby: vec!["c/sub"],
+      fast_glob: vec!["c/sub"],
+      glob_set: vec!["c/sub"],
+    },
+    "parent_of_search_root" => SemanticsTestCase {
+      input: vec!["packages/**", "!packages"],
+      globby: vec!["a", "b", "c", "c/sub"],
+      fast_glob: vec!["a", "b", "c", "c/sub"],
+      glob_set: vec!["a", "b", "c", "c/sub"],
+    },
+    "children" => SemanticsTestCase {
+      input: vec!["packages/**", "!packages/c/*"],
+      globby: vec!["a", "b", "c"],
+      fast_glob: vec!["a", "b", "c"],
+      glob_set: vec!["a", "b", "c"],
+    },
+    "descendants" => SemanticsTestCase {
+      input: vec!["packages/**", "!packages/c/**"],
+      globby: vec!["a", "b"],
+      fast_glob: vec!["a", "b"],
+      glob_set: vec!["a", "b", "c"],
+    },
+    "only_negated" => SemanticsTestCase {
+      input: vec!["!packages/c"],
+      globby: vec![],
+      fast_glob: vec![],
+      glob_set: vec![],
     },
   }
 
