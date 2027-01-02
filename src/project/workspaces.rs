@@ -39,11 +39,10 @@ impl Workspaces {
     utils::glob::collect(&base_dir, patterns, false)
   }
 
-  /// Full glob syntax is not supported yet.
-  /// - https://bun.sh/docs/install/workspaces
-  /// - https://github.com/oven-sh/bun/issues/1918
+  /// Support full glob syntax including negate patterns, which don't depend on the order unlike npm.
+  /// - [Workspaces | bun](https://bun.sh/docs/install/workspaces)
   fn resolve_bun_workspaces(base_dir: PathBuf, patterns: Option<Vec<String>>) -> Vec<PathBuf> {
-    utils::glob::collect(&base_dir, patterns, false)
+    utils::glob::collect_with_unordered_negate(&base_dir, patterns)
   }
 
   /// Support full glob syntax including negate patterns.
@@ -195,7 +194,6 @@ mod tests {
         packages: vec![
           PathBuf::from("./packages/a"),
           PathBuf::from("./packages/b"),
-          PathBuf::from("./packages/c"),
         ],
       },
     },

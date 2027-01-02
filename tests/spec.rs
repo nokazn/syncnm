@@ -1823,8 +1823,8 @@ fn spec_08_yarn_workspaces_object() {
 
 #[test]
 fn spec_08_bun_workspaces() {
-  let env = workspaces("bun", "bun.lock", json!(["packages/*"]));
-  assert_workspaces(&env, "bun", "packages/x", None);
+  let env = workspaces("bun", "bun.lock", json!(["packages/*", "!packages/y"]));
+  assert_workspaces(&env, "bun", "packages/x", Some("packages/y"));
 }
 
 #[test]
